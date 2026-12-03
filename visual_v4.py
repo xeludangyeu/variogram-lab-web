@@ -11,7 +11,7 @@ from scipy.spatial import cKDTree
 from itertools import combinations_with_replacement
 
 INK='#20364a'; MUTED='#526779'; GRID='#dbe4ec'; MISSING='#e8edf2'; ACCENT='#087f83'
-PALETTES={'Scientific':'viridis','GS+ Spectrum':'turbo','Terrain':'terrain','Cividis':'cividis'}
+PALETTES={'Scientific':'viridis','GS+ Spectrum':'turbo','Terrain':'terrain','Cividis':'cividis','Thermal':'magma'}
 
 def figure(size=(11,6)):
     return Figure(figsize=size,dpi=110,layout='constrained',facecolor='white')
@@ -184,20 +184,45 @@ def neighborhood(coords,query,k=12,radius=None,vertical_scale=1):
     if k<1 or vertical_scale<=0 or (radius is not None and radius<=0) or not np.all(np.isfinite(q)):raise ValueError('Kiểm tra k, bán kính, hệ số Z và tọa độ.')
     d,ix=cKDTree(c*s).query(q*s,k=min(k,len(c)),distance_upper_bound=radius if radius is not None else np.inf);d=np.atleast_1d(d);ix=np.atleast_1d(ix);valid=np.isfinite(d)&(ix<len(c));return ix[valid],d[valid]
 
-def neighborhood_figure(coords,values,query,k=12,radius=None,vertical_scale=1,label='Property'):
-    ix,d=neighborhood(coords,query,k,radius,vertical_scale);fig=figure((11,6));a=fig.add_subplot(121,projection='3d' if coords.shape[1]==3 else None);b=fig.add_subplot(122);title(fig,f'Search neighborhood | {len(ix)} / {k} samples')
+def neighborhood_figure(coords,values,query,k=12,radius=None,vertical_scale=1,
+                        anisotropy_azimuth=None,anisotropy_ratio=1.0,
+                        label='Property',selected_indices=None):
+    coords=np.asarray(coords,float); values=np.asarray(values,float); query=np.asarray(query,float)
+    from variogram_core import _metric_coords
+    metric_coords=_metric_coords(coords,vertical_scale,anisotropy_azimuth,anisotropy_ratio)
+    metric_query=_metric_coords(query.reshape(1,-1),vertical_scale,anisotropy_azimuth,anisotropy_ratio)[0]
+    if selected_indices is None:
+        tree=cKDTree(metric_coords)
+        d,ix=tree.query(metric_query,k=min(k,len(coords)),distance_upper_bound=radius if radius is not None else np.inf)
+        d=np.atleast_1d(d);ix=np.atleast_1d(ix);valid=np.isfinite(d)&(ix<len(coords));ix=ix[valid];d=d[valid]
+    else:
+        ix=np.asarray(selected_indices,dtype=int)
+        d=np.linalg.norm(metric_coords[ix]-metric_query,axis=1)
+        order=np.argsort(d);ix=ix[order];d=d[order]
+    fig=figure((11,6));a=fig.add_subplot(121,projection='3d' if coords.shape[1]==3 else None);b=fig.add_subplot(122);title(fig,f'Search neighborhood | {len(ix)} / {k} samples')
     if coords.shape[1]==1:
-        a.scatter(values,coords[:,0],c='#a9b9c7',s=20);a.scatter(values[ix],coords[ix,0],c=ACCENT,s=38,label='Neighbors');a.axhline(query[0],color='#cf4d30',label='Target depth');
-        if radius is not None: a.axhspan(query[0]-radius,query[0]+radius,alpha=.10,color=ACCENT)
+        a.scatter(values,coords[:,0],c='#a9b9c7',s=20);a.scatter(values[ix],coords[ix,0],c=ACCENT,s=38,label='Neighbors');a.axhline(query[0],color='#cf4d30',label='Target depth')
+        if radius is not None:a.axhspan(query[0]-radius,query[0]+radius,alpha=.10,color=ACCENT)
         a.invert_yaxis();style(a,'Depth neighborhood',label,'Depth');a.legend(fontsize=8)
     elif coords.shape[1]==3:
         a.scatter(*coords.T,c='#a9b9c7',s=12,alpha=.35);a.scatter(*coords[ix].T,c=ACCENT,s=34);a.scatter(*query,c='#cf4d30',marker='*',s=140);a.set(xlabel='X',ylabel='Y',zlabel='Z');a.set_box_aspect((1,1,.8))
-        for p in coords[ix]: a.plot(*np.array([query,p]).T,c=ACCENT,lw=.7,alpha=.55)
+        for p in coords[ix]:a.plot(*np.array([query,p]).T,c=ACCENT,lw=.7,alpha=.55)
+        if radius is not None:
+            theta=np.radians(float(anisotropy_azimuth or 0.0));ang=np.linspace(0,2*np.pi,100)
+            major=np.array([np.sin(theta),np.cos(theta)]);minor=np.array([np.cos(theta),-np.sin(theta)])
+            for lat in np.linspace(-np.pi/2,np.pi/2,7):
+                ring=query[:2,None]+radius*np.cos(lat)*np.outer(major,np.cos(ang))+radius*float(anisotropy_ratio)*np.cos(lat)*np.outer(minor,np.sin(ang))
+                zring=query[2]+radius/max(float(vertical_scale),1e-12)*np.sin(lat)*np.ones_like(ang)
+                a.plot(ring[0],ring[1],zring,color='#c28a3b',lw=.8,ls='--',alpha=.75)
     else:
-        from matplotlib.patches import Circle
+        from matplotlib.patches import Circle, Ellipse
         a.scatter(*coords.T,c='#a9b9c7',s=23);a.scatter(*coords[ix].T,c=ACCENT,s=37);a.scatter(*query,c='#cf4d30',marker='*',s=150,zorder=5)
-        for p in coords[ix]: a.plot(*np.array([query,p]).T,c=ACCENT,lw=.8,alpha=.6)
-        if radius is not None:a.add_patch(Circle(query,radius,fill=False,ls='--',ec=MUTED));a.autoscale_view()
+        for p in coords[ix]:a.plot(*np.array([query,p]).T,c=ACCENT,lw=.8,alpha=.6)
+        if radius is not None:
+            if anisotropy_azimuth is not None and anisotropy_ratio<.999:
+                patch=Ellipse(query,width=2*radius,height=2*radius*float(anisotropy_ratio),angle=90-float(anisotropy_azimuth),fill=False,ls='--',ec=MUTED,lw=1.6)
+            else:patch=Circle(query,radius,fill=False,ls='--',ec=MUTED,lw=1.6)
+            a.add_patch(patch);a.autoscale_view()
         style(a,'Search geometry','X','Y',True)
     b.barh(np.arange(len(ix)),d,color=ACCENT);b.set_yticks(np.arange(len(ix)),[f'#{i+1}' for i in ix]);b.invert_yaxis();style(b,'Effective distance to target','Distance','Sample ID');b.grid(axis='x',alpha=.18)
     tab=pd.DataFrame(coords[ix],columns=['Depth'] if coords.shape[1]==1 else list('XYZ'[:coords.shape[1]]));tab.insert(0,'sample_id',ix+1);tab['distance']=d;tab[label]=values[ix];return fig,tab
