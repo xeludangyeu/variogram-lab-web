@@ -28,7 +28,7 @@ def title(fig, text):
     fig.suptitle(text,fontsize=15,fontweight='bold',color=INK)
 
 def cmap_for(name):
-    c=colormaps[PALETTES.get(name,name)].copy(); c.set_bad(MISSING); return c
+    c=colormaps[PALETTES.get(name,name)].copy(); return c.with_extremes(bad=MISSING)
 
 def limits(a):
     f=np.asarray(a)[np.isfinite(a)]

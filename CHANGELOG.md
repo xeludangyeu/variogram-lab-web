@@ -24,7 +24,7 @@
 - Added formatted multi-sheet Excel workbook export.
 - Added a self-contained printable HTML report with embedded figures.
 - Expanded ZIP export with project JSON, summary, CSV files, Excel workbook, HTML report and high-resolution figures.
-- Added automated tests for V5 numerical, neighborhood and reporting features.
+- Added automated tests for V5 numerical, neighborhood, reporting and empty-workspace Streamlit smoke features.
 
 ### Scientific limitations
 - This is an independent implementation, not GS+ software and not a claim of exact numerical parity with GS+.

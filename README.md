@@ -74,7 +74,7 @@ python -m unittest discover -s tests -v
 python -m py_compile streamlit_app.py variogram_core.py visual_v4.py advanced_v5.py reporting_v5.py las_join_wellpath.py
 ```
 
-The V5 numerical-engine and diagnostics suite uses synthetic public fixtures and checks robust estimators, Matérn effective ranges, Simple Kriging, anisotropic distance transforms, balanced neighborhoods and report exports.
+The V5 numerical-engine and diagnostics suite uses synthetic public fixtures and checks robust estimators, Matérn effective ranges, Simple Kriging, anisotropic distance transforms, balanced neighborhoods and report exports. A Streamlit AppTest also opens the empty workspace and checks for script exceptions.
 The engine suite is run before packaging. The full hosted Streamlit UI still needs a
 browser smoke test after deployment.
 
