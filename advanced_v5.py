@@ -168,10 +168,23 @@ def balanced_neighbor_search(
 
 def data_quality_summary(coords: np.ndarray, values: np.ndarray) -> dict:
     """Transparent QC indicators; outliers are flagged, never silently removed."""
-    coords = np.asarray(coords, dtype=float)
-    values = np.asarray(values, dtype=float)
-    if coords.ndim != 2 or len(coords) != len(values) or len(values) == 0:
-        raise ValueError("Dữ liệu QC phải có tọa độ và thuộc tính cùng số mẫu.")
+    try:
+        coords = np.asarray(coords, dtype=float)
+        values = np.asarray(values, dtype=float).reshape(-1)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            "Dữ liệu QC phải là mảng tọa độ và thuộc tính dạng số. "
+            "Hãy kiểm tra cột thuộc tính và các giá trị thiếu."
+        ) from exc
+    if (
+        coords.ndim != 2
+        or coords.shape[1] not in (1, 2, 3)
+        or len(coords) != len(values)
+        or len(values) == 0
+    ):
+        raise ValueError("Dữ liệu QC phải có tọa độ 1D/2D/3D và thuộc tính cùng số mẫu.")
+    if not np.all(np.isfinite(coords)) or not np.all(np.isfinite(values)):
+        raise ValueError("Dữ liệu QC còn NaN/Inf; hãy xác nhận và lọc dữ liệu trước khi phân tích.")
     q1, q3 = np.percentile(values, [25, 75])
     iqr = float(q3 - q1)
     low, high = float(q1 - 1.5 * iqr), float(q3 + 1.5 * iqr)
