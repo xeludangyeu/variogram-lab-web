@@ -1,0 +1,24 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.env
+.env.*
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Streamlit secrets
+.streamlit/secrets.toml
+
+# Local/private datasets and uploads
+/private_data/
+/data_private/
+/uploads/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
