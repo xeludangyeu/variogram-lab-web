@@ -17,6 +17,16 @@ class StreamlitAppSmokeTests(unittest.TestCase):
         source = (ROOT / "streamlit_app.py").read_text(encoding="utf-8")
         self.assertNotIn("st.session_state.values", source)
 
+    def test_qc_histogram_uses_plotly_automatic_binning(self):
+        import plotly.graph_objects as go
+
+        source = (ROOT / "streamlit_app.py").read_text(encoding="utf-8")
+        self.assertNotIn("nbinsx='auto'", source)
+        self.assertNotIn('nbinsx="auto"', source)
+        # Omitting nbinsx lets Plotly choose a valid automatic bin size.
+        figure = go.Figure(go.Histogram(x=[1.0, 2.0, 2.0, 3.0]))
+        self.assertEqual(len(figure.data), 1)
+
     def test_data_quality_summary_validates_numeric_arrays(self):
         import numpy as np
         from advanced_v5 import data_quality_summary
