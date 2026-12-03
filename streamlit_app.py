@@ -11,6 +11,8 @@ import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 import streamlit as st
 from scipy.spatial import cKDTree
+from scipy.interpolate import griddata
+from scipy.ndimage import gaussian_filter, zoom
 
 from variogram_core import (
     DIRECTIONS, MODEL_NAMES, Dataset, create_map, create_profile, create_volume,
@@ -98,6 +100,64 @@ def style_fig(fig, height=440):
     fig.update_xaxes(showgrid=True, gridcolor='#edf1f6', zeroline=False, linecolor='#d8e0eb')
     fig.update_yaxes(showgrid=True, gridcolor='#edf1f6', zeroline=False, linecolor='#d8e0eb')
     return fig
+
+def build_anisotropy_display(surf, counts, edges, min_support, resolution=220):
+    """Create a smooth DISPLAY surface without changing empirical lag statistics.
+
+    Semivariance is interpolated only between sufficiently supported lag cells.
+    A nearest-cell distance mask prevents broad extrapolation across unsupported
+    regions. Pair counts are blurred only for the optional visual-density layer;
+    the original integer count matrix remains unchanged.
+    """
+    centers = (edges[:-1] + edges[1:]) / 2.0
+    bx, by = np.meshgrid(centers, centers)
+    valid = np.isfinite(surf) & (counts >= min_support)
+    if int(valid.sum()) < 4:
+        raise ValueError("Không đủ ô lag có hỗ trợ (N pairs) để dựng bề mặt mượt.")
+
+    points = np.column_stack((bx[valid], by[valid]))
+    values = np.asarray(surf[valid], dtype=float)
+    fine_axis = np.linspace(float(centers[0]), float(centers[-1]), int(resolution))
+    fx, fy = np.meshgrid(fine_axis, fine_axis)
+
+    # Cubic gives a smooth surface; linear is a robust fallback for sparse
+    # or nearly collinear lag support.
+    try:
+        smooth = griddata(points, values, (fx, fy), method="cubic")
+        if np.isfinite(smooth).sum() < max(20, int(0.10 * smooth.size)):
+            smooth = griddata(points, values, (fx, fy), method="linear")
+    except Exception:
+        smooth = griddata(points, values, (fx, fy), method="linear")
+
+    nearest, _ = cKDTree(points).query(
+        np.column_stack((fx.ravel(), fy.ravel())), k=1
+    )
+    cell_width = float(edges[1] - edges[0])
+    supported = nearest.reshape(fx.shape) <= 1.8 * cell_width
+    smooth[~supported] = np.nan
+
+    # NaN-aware Gaussian finishing: smooths pixel transitions but does not
+    # fill unsupported areas or alter the empirical matrix.
+    finite = np.isfinite(smooth)
+    if finite.any():
+        numerator = gaussian_filter(np.where(finite, smooth, 0.0), sigma=1.15)
+        denominator = gaussian_filter(finite.astype(float), sigma=1.15)
+        smooth = np.divide(
+            numerator, denominator, out=np.full_like(numerator, np.nan),
+            where=denominator > 0.25
+        )
+        smooth[~supported] = np.nan
+        smooth = np.maximum(smooth, 0.0)
+
+    # A display-only density layer. Exact integer counts remain in the input.
+    support_blur = gaussian_filter(np.asarray(counts, dtype=float), sigma=0.8)
+    factor = max(2, int(np.ceil(resolution / len(centers))))
+    support_hi = zoom(support_blur, (factor, factor), order=3)
+    support_hi = np.clip(support_hi, 0.0, None)
+    support_x = np.linspace(float(centers[0]), float(centers[-1]), support_hi.shape[1])
+    support_y = np.linspace(float(centers[0]), float(centers[-1]), support_hi.shape[0])
+    return fine_axis, fine_axis, smooth, support_x, support_y, support_hi, valid, centers
+
 
 def make_variogram_fig(iso, chosen, variance, empirical, var_name, palette='Scientific'):
     fig = go.Figure()
@@ -386,28 +446,137 @@ with tabs[1]:
 with tabs[2]:
     st.markdown('<div class="section-head">Anisotropy diagnostics</div><div class="section-sub">Experimental ΔX–ΔY semivariogram surface và mật độ cặp điểm hỗ trợ. Đây không phải bản đồ nội suy thuộc tính.</div>',unsafe_allow_html=True)
     coords=st.session_state.get('coords'); values=st.session_state.get('values')
-    if coords is None or coords.shape[1]==1: st.info('Bản đồ dị hướng ΔX–ΔY cần dữ liệu có tọa độ XY thực.')
+    if coords is None or coords.shape[1]==1:
+        st.info('Bản đồ dị hướng ΔX–ΔY cần dữ liệu có tọa độ XY thực.')
     else:
         q1,q2,q3=st.columns(3)
         with q1: bins=st.slider('Bins each axis',9,61,31,2)
         with q2: min_support=st.number_input('Minimum pair support / cell',1,100,3)
         with q3: max_lag_surface=st.number_input('Maximum lag',min_value=0.0001,value=float(default_lags(coords)[0]),format='%.5g')
         vband=None
-        if coords.shape[1]==3: vband=st.number_input('Vertical band |ΔZ| max',min_value=0.0001,value=float(max(np.ptp(coords[:,2])*.15,0.0001)),format='%.5g')
+        if coords.shape[1]==3:
+            vband=st.number_input('Vertical band |ΔZ| max',min_value=0.0001,value=float(max(np.ptp(coords[:,2])*.15,0.0001)),format='%.5g')
+
+        view_mode=st.radio(
+            'Surface rendering',
+            ['Bề mặt mượt (nội suy hiển thị)','Ô lag thực nghiệm (giá trị gốc)'],
+            horizontal=True,
+            key='aniso_display_mode'
+        )
+        show_raw_bins=st.checkbox(
+            'Hiện tâm các ô lag thực nghiệm trên bề mặt mượt',
+            value=False,
+            key='aniso_show_raw_bins'
+        )
         if st.button('TẠO ANISOTROPY MAP',type='primary'):
             try:
                 surf,count,edges=variogram_surface(coords,values,max_lag_surface,int(bins),int(min_support),vband)
                 st.session_state.aniso=(surf,count,edges)
-            except Exception as exc: st.error(str(exc))
+            except Exception as exc:
+                st.error(str(exc))
+
         if st.session_state.get('aniso') is not None:
             surf,count,edges=st.session_state.aniso
             centers=(edges[:-1]+edges[1:])/2
-            f1=go.Figure(go.Heatmap(x=centers,y=centers,z=surf,colorscale=PALETTE[palette_name],zsmooth='best',colorbar=dict(title='γ(Δh)'),hovertemplate='ΔX=%{x:.4g}<br>ΔY=%{y:.4g}<br>γ=%{z:.5g}<extra></extra>'))
-            f1.update_layout(title='Directional semivariance surface',xaxis_title='ΔX',yaxis_title='ΔY',yaxis_scaleanchor='x',yaxis_scaleratio=1)
-            st.plotly_chart(style_fig(f1,560),use_container_width=True,config={'displaylogo':False,'responsive':True,'toImageButtonOptions':{'format':'png','scale':3}})
-            f2=go.Figure(go.Heatmap(x=centers,y=centers,z=count,colorscale='Blues',colorbar=dict(title='N pairs'),hovertemplate='ΔX=%{x:.4g}<br>ΔY=%{y:.4g}<br>Pairs=%{z}<extra></extra>'))
-            f2.update_layout(title='Pair support / data density',xaxis_title='ΔX',yaxis_title='ΔY',yaxis_scaleanchor='x',yaxis_scaleratio=1)
-            st.plotly_chart(style_fig(f2,430),use_container_width=True)
+            supported=np.isfinite(surf)&(count>=int(min_support))
+            m1,m2,m3=st.columns(3)
+            m1.metric('Ô lag đủ hỗ trợ',f'{int(supported.sum()):,} / {surf.size:,}')
+            m2.metric('Số cặp vector ±Δ',f'{int(count.sum()):,}')
+            m3.metric('N pairs lớn nhất / ô',f'{int(count.max()) if count.size else 0:,}')
+
+            smooth_ready=False
+            if view_mode.startswith('Bề mặt mượt'):
+                try:
+                    fx,fy,smooth,sx,sy,support_smooth,valid_bins,raw_centers=build_anisotropy_display(
+                        surf,count,edges,int(min_support),resolution=240
+                    )
+                    smooth_ready=True
+                    st.caption(
+                        'Bề mặt màu được nội suy từ các ô lag đủ hỗ trợ và chỉ phục vụ hiển thị. '
+                        'Vùng trắng là nơi không đủ dữ liệu để nội suy đáng tin cậy; '
+                        'các giá trị thực nghiệm gốc và N pairs không bị thay đổi.'
+                    )
+                except Exception as exc:
+                    st.warning(f'Không thể dựng bề mặt mượt với cấu hình hiện tại: {exc} Đang hiển thị các ô lag thực nghiệm.')
+
+            if smooth_ready:
+                f1=go.Figure()
+                f1.add_trace(go.Heatmap(
+                    x=fx,y=fy,z=smooth,colorscale=PALETTE[palette_name],zsmooth='best',
+                    colorbar=dict(title='γ(Δh)'),
+                    hovertemplate='ΔX=%{x:.4g}<br>ΔY=%{y:.4g}<br>γ hiển thị=%{z:.5g}<extra></extra>'
+                ))
+                f1.add_trace(go.Contour(
+                    x=fx,y=fy,z=smooth,ncontours=12,showscale=False,
+                    contours=dict(coloring='lines',showlabels=False),
+                    line=dict(color='rgba(255,255,255,0.52)',width=0.7),
+                    hoverinfo='skip'
+                ))
+                if show_raw_bins and int(valid_bins.sum())>0:
+                    raw_x,raw_y=np.meshgrid(raw_centers,raw_centers)
+                    raw_custom=np.column_stack((surf[valid_bins],count[valid_bins]))
+                    f1.add_trace(go.Scatter(
+                        x=raw_x[valid_bins],y=raw_y[valid_bins],
+                        mode='markers',name='Ô lag thực nghiệm',
+                        marker=dict(size=5,color='rgba(255,255,255,0.92)',line=dict(color='#263b53',width=0.8)),
+                        customdata=raw_custom,
+                        hovertemplate='ΔX=%{x:.4g}<br>ΔY=%{y:.4g}<br>γ thực nghiệm=%{customdata[0]:.5g}<br>N pairs=%{customdata[1]:.0f}<extra></extra>'
+                    ))
+                f1.update_layout(
+                    title=dict(text='Directional semivariance surface · smooth display',x=.02,xanchor='left'),
+                    xaxis_title='Lag vector ΔX',yaxis_title='Lag vector ΔY',
+                    yaxis_scaleanchor='x',yaxis_scaleratio=1,hovermode='closest'
+                )
+                f2=go.Figure(go.Heatmap(
+                    x=sx,y=sy,z=support_smooth,colorscale='Blues',zsmooth='best',
+                    colorbar=dict(title='Smoothed N pairs'),
+                    hovertemplate='ΔX=%{x:.4g}<br>ΔY=%{y:.4g}<br>Support density=%{z:.2f}<extra></extra>'
+                ))
+                f2.update_layout(
+                    title=dict(text='Pair support density · smoothed display',x=.02,xanchor='left'),
+                    xaxis_title='Lag vector ΔX',yaxis_title='Lag vector ΔY',
+                    yaxis_scaleanchor='x',yaxis_scaleratio=1
+                )
+            else:
+                f1=go.Figure(go.Heatmap(
+                    x=centers,y=centers,z=surf,colorscale=PALETTE[palette_name],
+                    colorbar=dict(title='γ(Δh)'),
+                    hovertemplate='ΔX=%{x:.4g}<br>ΔY=%{y:.4g}<br>γ thực nghiệm=%{z:.5g}<extra></extra>'
+                ))
+                f1.update_layout(
+                    title=dict(text='Directional semivariance surface · raw lag cells',x=.02,xanchor='left'),
+                    xaxis_title='Lag vector ΔX',yaxis_title='Lag vector ΔY',
+                    yaxis_scaleanchor='x',yaxis_scaleratio=1
+                )
+                f2=go.Figure(go.Heatmap(
+                    x=centers,y=centers,z=count,colorscale='Blues',
+                    colorbar=dict(title='N pairs'),
+                    hovertemplate='ΔX=%{x:.4g}<br>ΔY=%{y:.4g}<br>N pairs=%{z:.0f}<extra></extra>'
+                ))
+                f2.update_layout(
+                    title=dict(text='Pair support / exact data density',x=.02,xanchor='left'),
+                    xaxis_title='Lag vector ΔX',yaxis_title='Lag vector ΔY',
+                    yaxis_scaleanchor='x',yaxis_scaleratio=1
+                )
+
+            st.plotly_chart(
+                style_fig(f1,560),use_container_width=True,
+                config={'displaylogo':False,'responsive':True,'toImageButtonOptions':{'format':'png','scale':3}}
+            )
+            st.plotly_chart(
+                style_fig(f2,460),use_container_width=True,
+                config={'displaylogo':False,'responsive':True,'toImageButtonOptions':{'format':'png','scale':3}}
+            )
+            with st.expander('Bảng ô lag thực nghiệm · γ(Δh) và N pairs',expanded=False):
+                raw_rows=[]
+                for iy,yc in enumerate(centers):
+                    for ix,xc in enumerate(centers):
+                        if count[iy,ix]>0:
+                            raw_rows.append({'ΔX':xc,'ΔY':yc,'Semivariance γ':surf[iy,ix],'N pairs':int(count[iy,ix])})
+                if raw_rows:
+                    st.dataframe(pd.DataFrame(raw_rows),use_container_width=True,height=280)
+                else:
+                    st.info('Không có cặp dữ liệu trong miền lag đã chọn.')
 
 with tabs[3]:
     st.markdown('<div class="section-head">Spatial interpolation studio</div><div class="section-sub">Kriging / IDW với estimate và uncertainty tách riêng. Dữ liệu 1D chỉ tạo profile theo Depth.</div>',unsafe_allow_html=True)
