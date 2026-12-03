@@ -11,8 +11,8 @@ import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 import streamlit as st
 from scipy.spatial import cKDTree
-from scipy.interpolate import griddata
-from scipy.ndimage import gaussian_filter, zoom
+from scipy.interpolate import griddata, RBFInterpolator
+from scipy.ndimage import gaussian_filter, map_coordinates
 
 from variogram_core import (
     DIRECTIONS, MODEL_NAMES, Dataset, create_map, create_profile, create_volume,
@@ -101,13 +101,13 @@ def style_fig(fig, height=440):
     fig.update_yaxes(showgrid=True, gridcolor='#edf1f6', zeroline=False, linecolor='#d8e0eb')
     return fig
 
-def build_anisotropy_display(surf, counts, edges, min_support, resolution=220):
-    """Create a smooth DISPLAY surface without changing empirical lag statistics.
+def build_anisotropy_display(surf, counts, edges, min_support, resolution=300):
+    """Build a smooth, display-only anisotropy surface with a support-aware mask.
 
-    Semivariance is interpolated only between sufficiently supported lag cells.
-    A nearest-cell distance mask prevents broad extrapolation across unsupported
-    regions. Pair counts are blurred only for the optional visual-density layer;
-    the original integer count matrix remains unchanged.
+    The empirical semivariance and integer pair-count arrays are never modified.
+    A regularized thin-plate RBF reduces cell-to-cell noise; a soft support mask
+    and nearest-observation distance prevent visually attractive extrapolation
+    into areas that are not adequately sampled.
     """
     centers = (edges[:-1] + edges[1:]) / 2.0
     bx, by = np.meshgrid(centers, centers)
@@ -117,47 +117,81 @@ def build_anisotropy_display(surf, counts, edges, min_support, resolution=220):
 
     points = np.column_stack((bx[valid], by[valid]))
     values = np.asarray(surf[valid], dtype=float)
+    cell_width = float(np.median(np.diff(edges)))
+    if not np.isfinite(cell_width) or cell_width <= 0:
+        raise ValueError("Khoảng cách giữa các lớp lag không hợp lệ.")
+
     fine_axis = np.linspace(float(centers[0]), float(centers[-1]), int(resolution))
     fx, fy = np.meshgrid(fine_axis, fine_axis)
+    query = np.column_stack((fx.ravel() / cell_width, fy.ravel() / cell_width))
+    points_scaled = points / cell_width
 
-    # Cubic gives a smooth surface; linear is a robust fallback for sparse
-    # or nearly collinear lag support.
+    # Normalize gamma before fitting so the regularization behaves consistently
+    # for porosity, permeability and other variables with very different units.
+    value_center = float(np.median(values))
+    value_scale = float(np.nanpercentile(values, 90) - np.nanpercentile(values, 10))
+    if not np.isfinite(value_scale) or value_scale <= np.finfo(float).eps:
+        value_scale = float(np.nanstd(values))
+    if not np.isfinite(value_scale) or value_scale <= np.finfo(float).eps:
+        value_scale = 1.0
+    values_scaled = (values - value_center) / value_scale
+
+    # Thin-plate RBF gives a continuous surface. Use local neighborhoods only
+    # for dense lag grids to keep browser refreshes responsive.
     try:
-        smooth = griddata(points, values, (fx, fy), method="cubic")
-        if np.isfinite(smooth).sum() < max(20, int(0.10 * smooth.size)):
-            smooth = griddata(points, values, (fx, fy), method="linear")
+        neighbors = None if len(points) <= 420 else min(64, len(points))
+        interpolator = RBFInterpolator(
+            points_scaled, values_scaled,
+            kernel="thin_plate_spline", smoothing=0.045, neighbors=neighbors
+        )
+        predicted = np.empty(len(query), dtype=float)
+        chunk_size = 12000
+        for begin in range(0, len(query), chunk_size):
+            finish = min(begin + chunk_size, len(query))
+            predicted[begin:finish] = interpolator(query[begin:finish])
+        smooth = predicted.reshape(fx.shape) * value_scale + value_center
     except Exception:
-        smooth = griddata(points, values, (fx, fy), method="linear")
+        # Robust fallback for sparse or nearly collinear support configurations.
+        try:
+            smooth = griddata(points, values, (fx, fy), method="cubic")
+        except Exception:
+            smooth = griddata(points, values, (fx, fy), method="linear")
+        if smooth is None or not np.isfinite(smooth).any():
+            smooth = griddata(points, values, (fx, fy), method="nearest")
 
-    nearest, _ = cKDTree(points).query(
-        np.column_stack((fx.ravel(), fy.ravel())), k=1
+    # Gentle final Gaussian finishing removes tiny numerical ripples. It is
+    # applied only to the display surface and is not used by any estimator.
+    finite = np.isfinite(smooth)
+    numerator = gaussian_filter(np.where(finite, smooth, 0.0), sigma=1.45)
+    denominator = gaussian_filter(finite.astype(float), sigma=1.45)
+    smooth = np.divide(
+        numerator, denominator, out=np.full_like(numerator, np.nan),
+        where=denominator > 0.18
     )
-    cell_width = float(edges[1] - edges[0])
-    supported = nearest.reshape(fx.shape) <= 1.8 * cell_width
+    smooth = np.maximum(smooth, 0.0)
+
+    # Smooth occupancy rather than using a hard rectangular cell mask. The
+    # nearest-support limit keeps the rounded boundary local to real lag cells.
+    index_axis = np.linspace(0, len(centers) - 1, int(resolution))
+    row_index, col_index = np.meshgrid(index_axis, index_axis, indexing="ij")
+    occupancy = gaussian_filter(valid.astype(float), sigma=1.05)
+    occupancy_hi = map_coordinates(
+        occupancy, [row_index, col_index], order=3, mode="nearest"
+    )
+    occupancy_hi = np.clip(occupancy_hi, 0.0, 1.0)
+    nearest, _ = cKDTree(points_scaled).query(query, k=1)
+    nearest = nearest.reshape(fx.shape)
+    supported = (occupancy_hi >= 0.055) & (nearest <= 2.45)
     smooth[~supported] = np.nan
 
-    # NaN-aware Gaussian finishing: smooths pixel transitions but does not
-    # fill unsupported areas or alter the empirical matrix.
-    finite = np.isfinite(smooth)
-    if finite.any():
-        numerator = gaussian_filter(np.where(finite, smooth, 0.0), sigma=1.15)
-        denominator = gaussian_filter(finite.astype(float), sigma=1.15)
-        smooth = np.divide(
-            numerator, denominator, out=np.full_like(numerator, np.nan),
-            where=denominator > 0.25
-        )
-        smooth[~supported] = np.nan
-        smooth = np.maximum(smooth, 0.0)
-
-    # A display-only density layer. Exact integer counts remain in the input.
-    support_blur = gaussian_filter(np.asarray(counts, dtype=float), sigma=0.8)
-    factor = max(2, int(np.ceil(resolution / len(centers))))
-    support_hi = zoom(support_blur, (factor, factor), order=3)
+    # This second layer is a smoothed visualization of pair support only.
+    # The exact integer N-pairs matrix is retained for the table and exports.
+    support_blur = gaussian_filter(np.asarray(counts, dtype=float), sigma=1.05)
+    support_hi = map_coordinates(
+        support_blur, [row_index, col_index], order=3, mode="nearest"
+    )
     support_hi = np.clip(support_hi, 0.0, None)
-    support_x = np.linspace(float(centers[0]), float(centers[-1]), support_hi.shape[1])
-    support_y = np.linspace(float(centers[0]), float(centers[-1]), support_hi.shape[0])
-    return fine_axis, fine_axis, smooth, support_x, support_y, support_hi, valid, centers
-
+    return fine_axis, fine_axis, smooth, fine_axis, fine_axis, support_hi, valid, centers
 
 def make_variogram_fig(iso, chosen, variance, empirical, var_name, palette='Scientific'):
     fig = go.Figure()
@@ -488,7 +522,7 @@ with tabs[2]:
             if view_mode.startswith('Bề mặt mượt'):
                 try:
                     fx,fy,smooth,sx,sy,support_smooth,valid_bins,raw_centers=build_anisotropy_display(
-                        surf,count,edges,int(min_support),resolution=240
+                        surf,count,edges,int(min_support),resolution=300
                     )
                     smooth_ready=True
                     st.caption(
@@ -502,14 +536,18 @@ with tabs[2]:
             if smooth_ready:
                 f1=go.Figure()
                 f1.add_trace(go.Heatmap(
-                    x=fx,y=fy,z=smooth,colorscale=PALETTE[palette_name],zsmooth='best',
-                    colorbar=dict(title='γ(Δh)'),
+                    x=fx,y=fy,z=smooth,colorscale=PALETTE[palette_name],
+                    zsmooth='best',hoverongaps=False,
+                    colorbar=dict(
+                        title='γ(Δh)',thickness=13,len=.78,outlinewidth=0,
+                        tickfont=dict(size=10)
+                    ),
                     hovertemplate='ΔX=%{x:.4g}<br>ΔY=%{y:.4g}<br>γ hiển thị=%{z:.5g}<extra></extra>'
                 ))
                 f1.add_trace(go.Contour(
                     x=fx,y=fy,z=smooth,ncontours=12,showscale=False,
                     contours=dict(coloring='lines',showlabels=False),
-                    line=dict(color='rgba(255,255,255,0.52)',width=0.7),
+                    line=dict(color='rgba(255,255,255,0.42)',width=.65),
                     hoverinfo='skip'
                 ))
                 if show_raw_bins and int(valid_bins.sum())>0:
@@ -518,55 +556,90 @@ with tabs[2]:
                     f1.add_trace(go.Scatter(
                         x=raw_x[valid_bins],y=raw_y[valid_bins],
                         mode='markers',name='Ô lag thực nghiệm',
-                        marker=dict(size=5,color='rgba(255,255,255,0.92)',line=dict(color='#263b53',width=0.8)),
+                        marker=dict(size=5,color='rgba(255,255,255,0.96)',line=dict(color='#263b53',width=.8)),
                         customdata=raw_custom,
                         hovertemplate='ΔX=%{x:.4g}<br>ΔY=%{y:.4g}<br>γ thực nghiệm=%{customdata[0]:.5g}<br>N pairs=%{customdata[1]:.0f}<extra></extra>'
                     ))
-                f1.update_layout(
-                    title=dict(text='Directional semivariance surface · smooth display',x=.02,xanchor='left'),
-                    xaxis_title='Lag vector ΔX',yaxis_title='Lag vector ΔY',
-                    yaxis_scaleanchor='x',yaxis_scaleratio=1,hovermode='closest'
-                )
-                f2=go.Figure(go.Heatmap(
-                    x=sx,y=sy,z=support_smooth,colorscale='Blues',zsmooth='best',
-                    colorbar=dict(title='Smoothed N pairs'),
-                    hovertemplate='ΔX=%{x:.4g}<br>ΔY=%{y:.4g}<br>Support density=%{z:.2f}<extra></extra>'
+                f2=go.Figure()
+                f2.add_trace(go.Heatmap(
+                    x=sx,y=sy,z=support_smooth,colorscale='Blues',
+                    zsmooth='best',zmin=0,hoverongaps=False,
+                    colorbar=dict(
+                        title='Mật độ cặp',thickness=13,len=.78,outlinewidth=0,
+                        tickfont=dict(size=10)
+                    ),
+                    hovertemplate='ΔX=%{x:.4g}<br>ΔY=%{y:.4g}<br>Mật độ hỗ trợ=%{z:.2f}<extra></extra>'
                 ))
-                f2.update_layout(
-                    title=dict(text='Pair support density · smoothed display',x=.02,xanchor='left'),
-                    xaxis_title='Lag vector ΔX',yaxis_title='Lag vector ΔY',
-                    yaxis_scaleanchor='x',yaxis_scaleratio=1
-                )
+                f2.add_trace(go.Contour(
+                    x=sx,y=sy,z=support_smooth,ncontours=8,showscale=False,
+                    contours=dict(coloring='lines',showlabels=False),
+                    line=dict(color='rgba(255,255,255,0.58)',width=.65),
+                    hoverinfo='skip'
+                ))
+                surface_title='Bề mặt bán phương sai thực nghiệm · hiển thị mượt'
+                support_title='Mật độ cặp điểm hỗ trợ · hiển thị mượt'
+                support_note='Màu thể hiện mật độ hỗ trợ đã làm mượt; số cặp nguyên gốc vẫn được giữ trong bảng bên dưới.'
             else:
                 f1=go.Figure(go.Heatmap(
                     x=centers,y=centers,z=surf,colorscale=PALETTE[palette_name],
-                    colorbar=dict(title='γ(Δh)'),
+                    colorbar=dict(title='γ(Δh)',thickness=13,len=.78,outlinewidth=0),
                     hovertemplate='ΔX=%{x:.4g}<br>ΔY=%{y:.4g}<br>γ thực nghiệm=%{z:.5g}<extra></extra>'
                 ))
-                f1.update_layout(
-                    title=dict(text='Directional semivariance surface · raw lag cells',x=.02,xanchor='left'),
-                    xaxis_title='Lag vector ΔX',yaxis_title='Lag vector ΔY',
-                    yaxis_scaleanchor='x',yaxis_scaleratio=1
-                )
                 f2=go.Figure(go.Heatmap(
                     x=centers,y=centers,z=count,colorscale='Blues',
-                    colorbar=dict(title='N pairs'),
+                    colorbar=dict(title='N pairs',thickness=13,len=.78,outlinewidth=0),
                     hovertemplate='ΔX=%{x:.4g}<br>ΔY=%{y:.4g}<br>N pairs=%{z:.0f}<extra></extra>'
                 ))
-                f2.update_layout(
-                    title=dict(text='Pair support / exact data density',x=.02,xanchor='left'),
-                    xaxis_title='Lag vector ΔX',yaxis_title='Lag vector ΔY',
-                    yaxis_scaleanchor='x',yaxis_scaleratio=1
+                surface_title='Bề mặt bán phương sai · ô lag gốc'
+                support_title='Mật độ cặp điểm · số đếm gốc'
+                support_note='Đây là số cặp nguyên gốc trong từng ô lag, không phải lớp dữ liệu đã làm mượt.'
+
+            for fig in (f1,f2):
+                fig.update_layout(
+                    paper_bgcolor='rgba(0,0,0,0)',plot_bgcolor='#fbfdff',
+                    font=dict(family='DM Sans, sans-serif',color='#233550',size=11),
+                    margin=dict(l=48,r=22,t=58,b=52),
+                    hoverlabel=dict(bgcolor='#10213d',font_color='white'),
+                    showlegend=False,hovermode='closest'
+                )
+                fig.update_xaxes(
+                    title_text='Độ lệch theo X · ΔX',showgrid=True,
+                    gridcolor='rgba(148,163,184,0.16)',zeroline=True,
+                    zerolinecolor='rgba(100,116,139,0.48)',linecolor='#d8e0eb',
+                    ticks='outside',tickfont=dict(size=10)
+                )
+                fig.update_yaxes(
+                    title_text='Độ lệch theo Y · ΔY',showgrid=True,
+                    gridcolor='rgba(148,163,184,0.16)',zeroline=True,
+                    zerolinecolor='rgba(100,116,139,0.48)',linecolor='#d8e0eb',
+                    ticks='outside',tickfont=dict(size=10),
+                    scaleanchor='x',scaleratio=1
+                )
+            f1.update_layout(title=dict(text=surface_title,x=.03,xanchor='left',font=dict(size=15)))
+            f2.update_layout(title=dict(text=support_title,x=.03,xanchor='left',font=dict(size=15)))
+
+            chart_left,chart_right=st.columns([1.08,1],gap='large')
+            with chart_left:
+                st.markdown('**01 · SEMIVARIANCE FIELD**')
+                st.caption('Trường bán phương sai theo vector dịch chuyển ΔX–ΔY.')
+                st.plotly_chart(
+                    style_fig(f1,540),use_container_width=True,
+                    config={'displaylogo':False,'responsive':True,'toImageButtonOptions':{'format':'png','scale':3}}
+                )
+            with chart_right:
+                st.markdown('**02 · PAIR SUPPORT**')
+                st.caption(support_note)
+                st.plotly_chart(
+                    style_fig(f2,540),use_container_width=True,
+                    config={'displaylogo':False,'responsive':True,'toImageButtonOptions':{'format':'png','scale':3}}
+                )
+            if smooth_ready:
+                st.caption(
+                    'Lưu ý: bề mặt mượt dùng RBF thin-plate spline và làm mịn hiển thị. '
+                    'Vùng trắng được giữ lại khi thiếu hỗ trợ; không ngoại suy tùy tiện. '
+                    'Semivariance và N pairs thực nghiệm không bị thay đổi.'
                 )
 
-            st.plotly_chart(
-                style_fig(f1,560),use_container_width=True,
-                config={'displaylogo':False,'responsive':True,'toImageButtonOptions':{'format':'png','scale':3}}
-            )
-            st.plotly_chart(
-                style_fig(f2,460),use_container_width=True,
-                config={'displaylogo':False,'responsive':True,'toImageButtonOptions':{'format':'png','scale':3}}
-            )
             with st.expander('Bảng ô lag thực nghiệm · γ(Δh) và N pairs',expanded=False):
                 raw_rows=[]
                 for iy,yc in enumerate(centers):
