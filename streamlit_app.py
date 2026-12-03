@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""VARIOGRAM LAB WEB - Streamlit front-end for the V4.1 geostatistics engine."""
+"""VARIOGRAM LAB WEB - Streamlit front-end for the V5 VIP geostatistics engine."""
 from __future__ import annotations
 
 import io, json, math, tempfile, zipfile
@@ -15,11 +15,14 @@ from scipy.interpolate import griddata, RBFInterpolator
 from scipy.ndimage import gaussian_filter, map_coordinates
 
 from variogram_core import (
-    DIRECTIONS, MODEL_NAMES, Dataset, create_map, create_profile, create_volume,
+    DIRECTIONS, MODEL_NAMES, Dataset, Fit, create_map, create_profile, create_volume,
     default_lags, estimate_empirical_sill, fit_all, fit_manual, leave_one_out,
-    model_gamma, prepare_depth, prepare_xyz, read_data, screen_unstable_lags,
-    variogram, variogram_surface,
+    model_gamma, plot_variograms, prepare_depth, prepare_xyz, read_data, screen_unstable_lags,
+    variogram, variogram_surface, _metric_coords,
 )
+from advanced_v5 import balanced_neighbor_search, data_quality_summary, directional_range_summary
+from reporting_v5 import build_excel_workbook, build_html_report, figure_bytes
+import visual_v4 as visual
 
 # -----------------------------------------------------------------------------
 # Page configuration and visual system
@@ -68,7 +71,7 @@ div[data-testid="stExpander"] { background:white; border:1px solid var(--line); 
 # -----------------------------------------------------------------------------
 TRANSFORMS = ['Gốc (không biến đổi)', 'log10', 'ln', 'sqrt', 'Rank / (N+1)', 'Median indicator (Z >= median)', 'Normal score (rankit)']
 WEIGHTS = ['Không trọng số', 'Theo số cặp N(h)', 'Theo sqrt(N)', 'Ưu tiên khoảng cách ngắn']
-ESTIMATORS = ['Classical', 'Cressie-Hawkins (robust)']
+ESTIMATORS = ['Classical', 'Cressie-Hawkins (robust)', 'Dowd (robust median)']
 PALETTE = {'Scientific':'Viridis', 'GS+ Spectrum':'Turbo', 'Terrain':'Earth', 'Cividis':'Cividis', 'Thermal':'Magma'}
 PLOT_LAYOUT = dict(
     template='plotly_white', paper_bgcolor='rgba(0,0,0,0)', plot_bgcolor='#ffffff',
@@ -240,8 +243,181 @@ def make_direction_fig(tab, label, chosen, var_name):
 def make_model_table(fits):
     rows=[]
     for f in fits:
-        rows.append({'Model':f.model,'RSS':f.rss,'Weighted objective':f.objective,'R²':f.r2,'Nugget C₀':f.nugget,'Sill C₀+C':f.sill,'Effective range':f.range_,'Linear slope':f.slope,'C/(C₀+C)':f.proportion,'Lags':f.n_lags,'Pairs':f.n_pairs,'Warning':f.warning})
+        n=max(int(f.n_lags),1)
+        k=1 if f.model=='Pure Nugget' else (2 if f.model=='Linear' else 3)
+        rss=max(float(f.rss),1e-30)
+        aic=n*np.log(rss/n)+2*k
+        aicc=aic+(2*k*(k+1)/(n-k-1) if n>k+1 else np.nan)
+        bic=n*np.log(rss/n)+k*np.log(n)
+        rows.append({'Model':f.model,'RSS':f.rss,'Weighted objective':f.objective,'AICc':aicc,'BIC':bic,'Parameters (k)':k,'R²':f.r2,'Nugget C₀':f.nugget,'Sill C₀+C':f.sill,'Effective range':f.range_,'Linear slope':f.slope,'C/(C₀+C)':f.proportion,'Lags':f.n_lags,'Pairs':f.n_pairs,'Warning':f.warning})
     return pd.DataFrame(rows)
+
+
+def make_directional_rose(summary):
+    table=summary.get('table') if summary else None
+    if table is None or table.empty: return None
+    valid=table[np.isfinite(table['Azimuth (°)']) & np.isfinite(table['Effective range'])]
+    if len(valid)<2: return None
+    theta=valid['Azimuth (°)'].to_numpy(float); radius=valid['Effective range'].to_numpy(float)
+    models=valid['Selected model'].astype(str).to_numpy()
+    fig=go.Figure(go.Scatterpolar(r=np.r_[radius,radius[0]],theta=np.r_[theta,theta[0]],mode='lines+markers',fill='toself',line=dict(color='#167e9b',width=2.8),marker=dict(size=9,color='#0e9f9a',line=dict(color='white',width=1.4)),name='Directional effective range',customdata=np.r_[models,models[:1]],hovertemplate='Azimuth=%{theta:.0f}°<br>Effective range=%{r:.5g}<br>Model=%{customdata}<extra></extra>'))
+    fig.update_layout(title='Directional continuity · effective range',polar=dict(bgcolor='#fbfdff',angularaxis=dict(direction='clockwise',rotation=90,showline=True,gridcolor='#e6edf4'),radialaxis=dict(showline=False,gridcolor='#e6edf4',rangemode='tozero')),showlegend=False,margin=dict(l=38,r=38,t=58,b=34))
+    return style_fig(fig,420)
+
+
+def _json_safe(value):
+    if isinstance(value,dict): return {str(k):_json_safe(v) for k,v in value.items()}
+    if isinstance(value,(list,tuple)): return [_json_safe(v) for v in value]
+    if isinstance(value,np.ndarray): return _json_safe(value.tolist())
+    if isinstance(value,pd.DataFrame): return _json_safe(value.to_dict(orient='records'))
+    if isinstance(value,pd.Series): return _json_safe(value.to_dict())
+    if isinstance(value,np.integer): return int(value)
+    if isinstance(value,(np.floating,float)): return float(value) if np.isfinite(value) else None
+    if isinstance(value,np.bool_): return bool(value)
+    if value is pd.NA or value is pd.NaT: return None
+    return value
+
+
+def build_project_payload():
+    coords=st.session_state.get('coords'); values=st.session_state.get('values')
+    if coords is None or values is None: raise ValueError('Chưa có dữ liệu đã xác nhận để lưu project.')
+    iso=st.session_state.get('iso'); directions=st.session_state.get('directions',{})
+    fits=st.session_state.get('fits',[]); chosen=st.session_state.get('chosen_fit')
+    summary=st.session_state.get('directional_summary')
+    return _json_safe({'format':'VARIOGRAM_LAB_PROJECT','version':'5.0','dataset_title':st.session_state.get('dataset_title','Saved project'),'variable':st.session_state.get('var_name','Property'),'mode':st.session_state.get('mode','2D'),'coordinate_names':st.session_state.get('coordinate_names',list('XYZ'[:coords.shape[1]])),'transform':st.session_state.get('transform','Gốc (không biến đổi)'),'coords':coords,'values':values,'statistics':st.session_state.get('stats',{}),'lag_settings':st.session_state.get('lag_settings',{}),'isotropic_variogram':iso.to_dict(orient='records') if iso is not None else None,'directional_variograms':{str(k):v.to_dict(orient='records') for k,v in directions.items()},'fits':[f.dictionary() for f in fits],'chosen_fit':chosen.dictionary() if chosen is not None else None,'empirical_sill':st.session_state.get('empirical'),'directional_summary':{'table':summary['table'].to_dict(orient='records'),'major_azimuth':summary.get('major_azimuth'),'major_range':summary.get('major_range'),'minor_range':summary.get('minor_range'),'minor_major_ratio':summary.get('minor_major_ratio'),'note':summary.get('note')} if summary else None,'kriging_anisotropy':st.session_state.get('kriging_anisotropy',{})})
+
+
+def restore_project(payload):
+    if payload.get('format')!='VARIOGRAM_LAB_PROJECT': raise ValueError('Đây không phải tệp project VARIOGRAM LAB.')
+    coords=np.asarray(payload.get('coords'),dtype=float); values=np.asarray(payload.get('values'),dtype=float)
+    if coords.ndim!=2 or coords.shape[1] not in (1,2,3) or len(coords)!=len(values) or len(values)<3: raise ValueError('Cấu trúc tọa độ/thuộc tính trong project không hợp lệ.')
+    names=list(payload.get('coordinate_names') or list('XYZ'[:coords.shape[1]]))
+    if len(names)!=coords.shape[1]: names=list('XYZ'[:coords.shape[1]])
+    var_name=str(payload.get('variable','Property')); frame=pd.DataFrame({names[i]:coords[:,i] for i in range(coords.shape[1])}); frame[var_name]=values
+    title=str(payload.get('dataset_title','Saved project')); ds=Dataset(frame,title,'Saved VARIOGRAM LAB project','VARIOGRAM LAB Project')
+    stats=payload.get('statistics') or {}; stats.update({'records':len(values),'excluded':int(stats.get('excluded',0)),'mean':float(np.mean(values)),'variance':float(np.var(values,ddof=1)) if len(values)>1 else 0.0,'dimension':coords.shape[1]})
+    for key in ('geometry_rank','duplicates_averaged'): stats.setdefault(key,0)
+    st.session_state.update(dataset=ds,upload_name=title,coords=coords,values=values,stats=stats,mode=str(payload.get('mode','2D')),var_name=var_name,coordinate_names=names,dataset_title=title,transform=str(payload.get('transform','Gốc (không biến đổi)')),lag_settings=payload.get('lag_settings') or {})
+    iso=payload.get('isotropic_variogram'); st.session_state.iso=pd.DataFrame(iso) if iso else None
+    directions={}
+    for key,records in (payload.get('directional_variograms') or {}).items():
+        try: parsed_key=float(key)
+        except (TypeError,ValueError): parsed_key=key
+        directions[parsed_key]=pd.DataFrame(records)
+    st.session_state.directions=directions
+    def make_fit(raw):
+        if not raw: return None
+        values=dict(raw)
+        if 'range' in values: values['range_']=values.pop('range')
+        return Fit(**values)
+    fits=[make_fit(item) for item in payload.get('fits',[])]; fits=[item for item in fits if item is not None]
+    chosen=make_fit(payload.get('chosen_fit'))
+    if chosen is None and fits: chosen=fits[0]
+    st.session_state.fits=fits; st.session_state.chosen_fit=chosen; st.session_state.empirical=payload.get('empirical_sill') or {}
+    raw_summary=payload.get('directional_summary')
+    if raw_summary: st.session_state.directional_summary={'table':pd.DataFrame(raw_summary.get('table',[])),'major_azimuth':raw_summary.get('major_azimuth'),'major_range':raw_summary.get('major_range'),'minor_range':raw_summary.get('minor_range'),'minor_major_ratio':raw_summary.get('minor_major_ratio'),'note':raw_summary.get('note','')}
+    else: st.session_state.pop('directional_summary',None)
+    if chosen is not None: st.session_state.selected_model=chosen.model
+    if payload.get('kriging_anisotropy'): st.session_state.kriging_anisotropy=payload.get('kriging_anisotropy')
+    else: st.session_state.pop('kriging_anisotropy',None)
+    for key in ('grid','cv_df','cv_metrics','aniso','trend','neighborhood','neighborhood_meta','export_bytes','analysis_summary'): st.session_state.pop(key,None)
+
+
+def build_export_zip():
+    buf=io.BytesIO(); figures={}; tables={}; sheets={}
+    coords=st.session_state.get('coords'); values=st.session_state.get('values')
+    iso=st.session_state.get('iso'); dirs=st.session_state.get('directions',{}); fits=st.session_state.get('fits',[])
+    chosen=st.session_state.get('chosen_fit'); cv=st.session_state.get('cv_df'); metrics=st.session_state.get('cv_metrics')
+    grid=st.session_state.get('grid'); stats=st.session_state.get('stats',{}); var_name=st.session_state.get('var_name','Property')
+    empirical=st.session_state.get('empirical',{}); aniso=st.session_state.get('aniso')
+    trend=st.session_state.get('trend'); neighborhood=st.session_state.get('neighborhood')
+    project=build_project_payload()
+    if coords is not None and values is not None:
+        names=st.session_state.get('coordinate_names',list('XYZ'[:coords.shape[1]])); clean=pd.DataFrame({names[i]:coords[:,i] for i in range(coords.shape[1])}); clean[var_name]=values
+        sheets['Clean data']=clean; tables['Clean data']=clean
+    if iso is not None: sheets['Isotropic variogram']=iso; tables['Isotropic variogram']=iso
+    if dirs:
+        directional=pd.concat([table.assign(Direction=str(key)) for key,table in dirs.items()],ignore_index=True)
+        sheets['Directional variograms']=directional; tables['Directional variograms']=directional
+    model_table=make_model_table(fits) if fits else pd.DataFrame()
+    if len(model_table): sheets['Model comparison']=model_table; tables['Model comparison']=model_table
+    summary=st.session_state.get('analysis_summary') or {}
+    if summary:
+        flat_summary=pd.DataFrame([{'Setting':str(k),'Value':json.dumps(_json_safe(v),ensure_ascii=False) if isinstance(v,(dict,list,tuple)) else _json_safe(v)} for k,v in summary.items()])
+        sheets['Summary']=flat_summary; tables['Summary']=flat_summary
+    if cv is not None: sheets['Cross validation']=cv; tables['Cross validation']=cv
+    if grid is not None:
+        if len(grid)==3:
+            d,p,sd=grid; grid_table=pd.DataFrame({'Depth':d,'Estimate':p,'Estimation_SD':sd})
+        elif len(grid)==4:
+            xx,yy,p,sd=grid; grid_table=pd.DataFrame({'X':xx.ravel(),'Y':yy.ravel(),'Estimate':p.ravel(),'Estimation_SD':sd.ravel()})
+        else:
+            xx,yy,zz,p,sd=grid; grid_table=pd.DataFrame({'X':xx.ravel(),'Y':yy.ravel(),'Z':zz.ravel(),'Estimate':p.ravel(),'Estimation_SD':sd.ravel()})
+        sheets['Interpolation grid']=grid_table; tables['Interpolation grid']=grid_table
+    if trend is not None and coords is not None:
+        fitted,residual,trend_metrics,degree=trend
+        trend_table=pd.DataFrame({f'Coordinate_{i+1}':coords[:,i] for i in range(coords.shape[1])}); trend_table['Observed']=values; trend_table['Trend']=fitted; trend_table['Residual']=residual
+        sheets['Trend residuals']=trend_table; tables['Trend residuals']=trend_table
+    if neighborhood is not None: sheets['Neighborhood']=neighborhood; tables['Neighborhood']=neighborhood
+    directional_summary=st.session_state.get('directional_summary')
+    if directional_summary and len(directional_summary.get('table',[])):
+        sheets['Directional ranges']=directional_summary['table']; tables['Directional ranges']=directional_summary['table']
+    def add_figure(zf,name,fig):
+        if fig is None: return
+        try:
+            png=figure_bytes(fig,'png',240); zf.writestr(f'figures/{name}.png',png); figures[f'{name}.png']=png
+        except Exception as exc: zf.writestr(f'figures/{name}_export_error.txt',str(exc))
+    with zipfile.ZipFile(buf,'w',zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr('project_v5.json',json.dumps(project,ensure_ascii=False,indent=2))
+        zf.writestr('analysis_summary.json',json.dumps(_json_safe(summary),ensure_ascii=False,indent=2))
+        if iso is not None: zf.writestr('isotropic_variogram.csv',iso.to_csv(index=False))
+        for key,table in dirs.items(): zf.writestr(f'directional_{str(key).replace(" ","_")}.csv',table.to_csv(index=False))
+        if len(model_table): zf.writestr('model_comparison.csv',model_table.to_csv(index=False))
+        if cv is not None: zf.writestr('cross_validation.csv',cv.to_csv(index=False))
+        if coords is not None and values is not None: zf.writestr('cleaned_data.csv',clean.to_csv(index=False))
+        if grid is not None: zf.writestr('interpolation_results.csv',grid_table.to_csv(index=False))
+        if trend is not None and coords is not None: zf.writestr('trend_residuals.csv',trend_table.to_csv(index=False))
+        if neighborhood is not None: zf.writestr('neighborhood.csv',neighborhood.to_csv(index=False))
+        if aniso is not None:
+            surf,count,edges=aniso; centers=(edges[:-1]+edges[1:])/2; raw=[]
+            for iy,yc in enumerate(centers):
+                for ix,xc in enumerate(centers):
+                    if count[iy,ix]>0: raw.append({'Delta_X':xc,'Delta_Y':yc,'Semivariance':surf[iy,ix],'Pair_count':int(count[iy,ix])})
+            if raw: zf.writestr('anisotropy_surface.csv',pd.DataFrame(raw).to_csv(index=False))
+        if iso is not None and chosen is not None:
+            try: add_figure(zf,'variogram_diagnostics',plot_variograms(iso,dirs,chosen,var_name,float(stats.get('variance',np.nan)),empirical))
+            except Exception as exc: zf.writestr('figures/variogram_export_error.txt',str(exc))
+        if aniso is not None:
+            try:
+                surf,count,edges=aniso
+                add_figure(zf,'anisotropy_surface',visual.surface_map(surf,count,edges,var_name,min_pairs=1,normalize=True,sample_variance=float(stats.get('variance',1.0)),palette='Scientific'))
+            except Exception as exc: zf.writestr('figures/anisotropy_export_error.txt',str(exc))
+        if grid is not None and coords is not None:
+            try:
+                if len(grid)==3: add_figure(zf,'depth_profile',visual.plot_profile(coords,values,grid,var_name))
+                elif len(grid)==4: add_figure(zf,'interpolation_2d',visual.plot_map(coords,values,grid,var_name,palette='Scientific',mode='Smooth',lines=True))
+                else:
+                    add_figure(zf,'xyz_orthogonal_slices',visual.plot_volume_slices(grid,var_name,palette='Scientific',mode='Smooth',lines=True))
+                    add_figure(zf,'xyz_3d_volume',visual.plot_volume_3d(grid,coords,values,var_name,mode='Smooth',percentile=65))
+            except Exception as exc: zf.writestr('figures/interpolation_export_error.txt',str(exc))
+        if trend is not None and coords is not None:
+            try: fig,_=visual.trend_figure(coords,values,var_name,degree=int(trend[3])); add_figure(zf,'trend_diagnostics',fig)
+            except Exception as exc: zf.writestr('figures/trend_export_error.txt',str(exc))
+        if neighborhood is not None and coords is not None:
+            try:
+                meta=st.session_state.get('neighborhood_meta',{})
+                fig,_=visual.neighborhood_figure(coords,values,np.asarray(meta.get('target',np.median(coords,axis=0))),k=int(meta.get('max_neighbors',12)),radius=meta.get('radius'),vertical_scale=float(meta.get('vertical_scale',1.0)),anisotropy_azimuth=meta.get('anisotropy_azimuth'),anisotropy_ratio=float(meta.get('anisotropy_ratio',1.0)),label=var_name,selected_indices=(neighborhood['Sample ID'].to_numpy(int)-1) if 'Sample ID' in neighborhood.columns else None)
+                add_figure(zf,'neighborhood_geometry',fig)
+            except Exception as exc: zf.writestr('figures/neighborhood_export_error.txt',str(exc))
+        if cv is not None and metrics is not None:
+            try: add_figure(zf,'cross_validation',visual.cv_figure(cv,metrics))
+            except Exception as exc: zf.writestr('figures/cv_export_error.txt',str(exc))
+        excel=build_excel_workbook(sheets) if sheets else b''
+        if excel: zf.writestr('VARIOGRAM_LAB_V5_RESULTS.xlsx',excel)
+        report_summary={'Dataset':st.session_state.get('dataset_title','—'),'Variable':var_name,'Dimension':st.session_state.get('mode','—'),'Samples':len(values) if values is not None else 0,'Mean':stats.get('mean'),'Sample variance':stats.get('variance'),'Selected model':chosen.model if chosen is not None else 'Not fitted','Nugget C0':chosen.nugget if chosen is not None else None,'Model sill C0+C':chosen.sill if chosen is not None else None,'Effective range':chosen.range_ if chosen is not None else None,'Lag settings':st.session_state.get('lag_settings',{}),'Cross-validation':metrics or 'Not run','Geometric anisotropy':{'major azimuth':directional_summary.get('major_azimuth') if directional_summary else None,'minor/major range ratio':directional_summary.get('minor_major_ratio') if directional_summary else None}}
+        zf.writestr('VARIOGRAM_LAB_V5_REPORT.html',build_html_report(report_summary,figures,tables))
+        zf.writestr('README_EXPORT.txt','VARIOGRAM LAB WEB V5 VIP export package\n1. HTML report: printable report with embedded figures.\n2. Excel workbook: multi-sheet analysis workbook.\n3. project_v5.json: reusable project with prepared coordinates, values and variogram fits.\n4. figures/: high-resolution PNG figures.\n5. CSV files: raw numeric outputs.\nVisual smoothing affects rendering only; it does not modify computed estimates or experimental variograms.\nThis independent implementation is not GS+ software. Validate assumptions and cross-validation before engineering use.\n')
+    buf.seek(0); return buf.getvalue()
 
 def make_trend(coords, values, degree=1):
     x=np.asarray(coords,float)
@@ -368,7 +544,7 @@ def make_trend_diagnostic_figs(coords, values, fitted, residual, var_name):
     return spatial,diag
 
 
-def make_neighborhood_figs(coords, values, target, tab, radius, var_name):
+def make_neighborhood_figs(coords, values, target, tab, radius, var_name, *, anisotropy_azimuth=None, anisotropy_ratio=1.0, vertical_scale=1.0):
     """Visualize the exact selected neighborhood and its effective distances."""
     coords=np.asarray(coords,float); target=np.asarray(target,float)
     ids=tab['Sample ID'].to_numpy(int)-1
@@ -399,13 +575,13 @@ def make_neighborhood_figs(coords, values, target, tab, radius, var_name):
         spatial.update_layout(title='Depth search neighborhood',xaxis_title='Depth',yaxis_title=var_name)
     elif coords.shape[1]==2:
         spatial=go.Figure()
-        spatial.add_shape(
-            type='circle',xref='x',yref='y',
-            x0=target[0]-radius,x1=target[0]+radius,
-            y0=target[1]-radius,y1=target[1]+radius,
-            line=dict(color='#d28b32',width=1.6,dash='dash'),
-            fillcolor='rgba(210,139,50,.035)'
-        )
+        if anisotropy_azimuth is not None and anisotropy_ratio < 0.999:
+            theta=np.radians(float(anisotropy_azimuth)); angle=np.linspace(0,2*np.pi,181)
+            major=np.array([np.sin(theta),np.cos(theta)]); minor=np.array([np.cos(theta),-np.sin(theta)])
+            ellipse=target[:2,None]+radius*np.outer(major,np.cos(angle))+radius*float(anisotropy_ratio)*np.outer(minor,np.sin(angle))
+            spatial.add_trace(go.Scatter(x=ellipse[0],y=ellipse[1],mode='lines',name='Anisotropic search ellipse',line=dict(color='#d28b32',width=2,dash='dash'),fill='toself',fillcolor='rgba(210,139,50,.045)',hoverinfo='skip'))
+        else:
+            spatial.add_shape(type='circle',xref='x',yref='y',x0=target[0]-radius,x1=target[0]+radius,y0=target[1]-radius,y1=target[1]+radius,line=dict(color='#d28b32',width=1.6,dash='dash'),fillcolor='rgba(210,139,50,.035)')
         spatial.add_trace(go.Scatter(
             x=coords[:,0],y=coords[:,1],mode='markers',name='All samples',
             marker=dict(size=7,color='#c4cfdd',opacity=.72,line=dict(color='white',width=.5)),
@@ -440,6 +616,12 @@ def make_neighborhood_figs(coords, values, target, tab, radius, var_name):
         )
     else:
         spatial=go.Figure()
+        theta=np.radians(float(anisotropy_azimuth or 0.0)); angle=np.linspace(0,2*np.pi,100)
+        major=np.array([np.sin(theta),np.cos(theta)]); minor=np.array([np.cos(theta),-np.sin(theta)])
+        for latitude in np.linspace(-np.pi/2,np.pi/2,7):
+            ring=target[:2,None]+radius*np.cos(latitude)*np.outer(major,np.cos(angle))+radius*float(anisotropy_ratio)*np.cos(latitude)*np.outer(minor,np.sin(angle))
+            zring=target[2]+(radius/max(float(vertical_scale),1e-12))*np.sin(latitude)*np.ones_like(angle)
+            spatial.add_trace(go.Scatter3d(x=ring[0],y=ring[1],z=zring,mode='lines',name='Search ellipsoid' if latitude==-np.pi/2 else None,showlegend=latitude==-np.pi/2,line=dict(color='rgba(210,139,50,.75)',width=2,dash='dash'),hoverinfo='skip'))
         spatial.add_trace(go.Scatter3d(
             x=coords[:,0],y=coords[:,1],z=coords[:,2],mode='markers',
             name='All samples',marker=dict(size=3,color='#b9c5d4',opacity=.34),
@@ -505,47 +687,30 @@ def make_neighborhood_figs(coords, values, target, tab, radius, var_name):
     return spatial,distance
 
 
-def build_export_zip():
-    buf=io.BytesIO()
-    with zipfile.ZipFile(buf,'w',zipfile.ZIP_DEFLATED) as zf:
-        zf.writestr('analysis_summary.json',json.dumps(st.session_state.get('analysis_summary',{}),ensure_ascii=False,indent=2,default=str))
-        iso=st.session_state.get('iso')
-        if iso is not None: zf.writestr('isotropic_variogram.csv',iso.to_csv(index=False))
-        dirs=st.session_state.get('directions',{})
-        for key,df in dirs.items(): zf.writestr(f'directional_{str(key).replace(" ","_")}.csv',df.to_csv(index=False))
-        fits=st.session_state.get('fits',[])
-        if fits: zf.writestr('model_comparison.csv',make_model_table(fits).to_csv(index=False))
-        cv=st.session_state.get('cv_df')
-        if cv is not None: zf.writestr('cross_validation.csv',cv.to_csv(index=False))
-        grid=st.session_state.get('grid')
-        if grid is not None:
-            if len(grid)==3:
-                d,p,sd=grid; tab=pd.DataFrame({'Depth':d,'Estimate':p,'Estimation_SD':sd})
-            elif len(grid)==4:
-                xx,yy,p,sd=grid; tab=pd.DataFrame({'X':xx.ravel(),'Y':yy.ravel(),'Estimate':p.ravel(),'Estimation_SD':sd.ravel()})
-            else:
-                xx,yy,zz,p,sd=grid; tab=pd.DataFrame({'X':xx.ravel(),'Y':yy.ravel(),'Z':zz.ravel(),'Estimate':p.ravel(),'Estimation_SD':sd.ravel()})
-            zf.writestr('interpolation_results.csv',tab.to_csv(index=False))
-        coords=st.session_state.get('coords'); vals=st.session_state.get('values')
-        if coords is not None:
-            names=['Depth'] if coords.shape[1]==1 else (['X','Y'] if coords.shape[1]==2 else ['X','Y','Zcoord'])
-            data={k:coords[:,i] for i,k in enumerate(names)}; data['Property']=vals
-            zf.writestr('cleaned_data.csv',pd.DataFrame(data).to_csv(index=False))
-    buf.seek(0); return buf.getvalue()
-
-# -----------------------------------------------------------------------------
 # Sidebar: file and analysis controls
 # -----------------------------------------------------------------------------
 with st.sidebar:
     st.markdown("### 📐 VARIOGRAM LAB")
-    st.caption("V4.1 engine · Web interface")
+    st.caption("V5 VIP engine · Web interface")
     upload=st.file_uploader('Mở dữ liệu',type=['dat','las','csv','tsv','txt','xlsx','xlsm'])
+    project_upload=st.file_uploader('Mở project đã lưu (.json)',type=['json'],key='project_upload')
     st.markdown('---')
     st.markdown('**Quy trình phân tích**')
     st.markdown('1. Nạp dữ liệu và gán cột\n2. Tính Variogram & AutoFit\n3. Kiểm tra dị hướng\n4. Kriging / bản đồ\n5. Xu hướng & lân cận\n6. Cross-validation & xuất')
     st.markdown('---')
     palette_name=st.selectbox('Bảng màu bản đồ',list(PALETTE.keys()),index=0)
     st.caption('HYBRID UI · Sidebar tối, workspace sáng. Làm mượt chỉ tác động hiển thị, không thay đổi dữ liệu tính toán gốc.')
+
+if project_upload is not None:
+    project_signature=f'{project_upload.name}:{len(project_upload.getvalue())}'
+    if st.session_state.get('project_signature') != project_signature:
+        try:
+            payload=json.loads(project_upload.getvalue().decode('utf-8-sig'))
+            restore_project(payload)
+            st.session_state.project_signature=project_signature
+            st.success('Đã khôi phục project VARIOGRAM LAB V5.')
+        except Exception as exc:
+            st.error(f'Không thể mở project: {exc}')
 
 if upload is not None:
     signature=f'{upload.name}:{len(upload.getvalue())}'
@@ -558,7 +723,7 @@ if upload is not None:
             st.session_state.dataset=ds
             st.session_state.upload_name=upload.name
             st.session_state.upload_signature=signature
-            for key in ['coords','values','stats','iso','directions','fits','chosen_fit','manual_fit','grid','cv_df','cv_metrics','aniso','trend','neighborhood','export_bytes','analysis_summary','selected_model']:
+            for key in ['coords','values','stats','iso','directions','fits','chosen_fit','manual_fit','grid','cv_df','cv_metrics','aniso','trend','neighborhood','export_bytes','analysis_summary','selected_model','directional_summary','kriging_anisotropy']:
                 st.session_state.pop(key,None)
         except Exception as exc:
             st.error(f'Không đọc được tệp: {exc}')
@@ -594,7 +759,7 @@ with tabs[0]:
                 try:
                     coords,values,stats=prepare_depth(ds,depth_col,prop_col,transform,missing)
                     st.session_state.update(coords=coords,values=values,stats=stats,mode='1D',var_name=prop_col,coordinate_names=['Depth'],dataset_title=ds.title,transform=transform)
-                    for key in ['iso','directions','fits','chosen_fit','manual_fit','grid','cv_df','cv_metrics','aniso','trend','neighborhood','export_bytes','selected_model']: st.session_state.pop(key,None)
+                    for key in ['iso','directions','fits','chosen_fit','manual_fit','grid','cv_df','cv_metrics','aniso','trend','neighborhood','export_bytes','selected_model','directional_summary','kriging_anisotropy']: st.session_state.pop(key,None)
                     st.success(f'Đã chuẩn bị {len(values)} mẫu theo chiều sâu.')
                 except Exception as exc: st.error(str(exc))
         elif mode.startswith('2D'):
@@ -605,7 +770,7 @@ with tabs[0]:
                 try:
                     coords,values,stats=prepare_xyz(ds,xcol,ycol,prop_col,transform,missing)
                     st.session_state.update(coords=coords,values=values,stats=stats,mode='2D',var_name=prop_col,coordinate_names=[xcol,ycol],dataset_title=ds.title,transform=transform)
-                    for key in ['iso','directions','fits','chosen_fit','manual_fit','grid','cv_df','cv_metrics','aniso','trend','neighborhood','export_bytes','selected_model']: st.session_state.pop(key,None)
+                    for key in ['iso','directions','fits','chosen_fit','manual_fit','grid','cv_df','cv_metrics','aniso','trend','neighborhood','export_bytes','selected_model','directional_summary','kriging_anisotropy']: st.session_state.pop(key,None)
                     st.success(f'Đã chuẩn bị {len(values)} mẫu XY.')
                 except Exception as exc: st.error(str(exc))
         else:
@@ -617,7 +782,7 @@ with tabs[0]:
                 try:
                     coords,values,stats=prepare_xyz(ds,xcol,ycol,prop_col,transform,missing,coordinate_zcol=zcoord)
                     st.session_state.update(coords=coords,values=values,stats=stats,mode='3D',var_name=prop_col,coordinate_names=[xcol,ycol,zcoord],dataset_title=ds.title,transform=transform)
-                    for key in ['iso','directions','fits','chosen_fit','manual_fit','grid','cv_df','cv_metrics','aniso','trend','neighborhood','export_bytes','selected_model']: st.session_state.pop(key,None)
+                    for key in ['iso','directions','fits','chosen_fit','manual_fit','grid','cv_df','cv_metrics','aniso','trend','neighborhood','export_bytes','selected_model','directional_summary','kriging_anisotropy']: st.session_state.pop(key,None)
                     st.success(f'Đã chuẩn bị {len(values)} mẫu XYZ.')
                 except Exception as exc: st.error(str(exc))
         if st.session_state.get('coords') is not None:
@@ -627,6 +792,18 @@ with tabs[0]:
             for col,(lab,val) in zip(cols_m,[('Valid samples',stats['records']),('Excluded',stats['excluded']),('Mean',fmt(stats['mean'],5)),('Variance',fmt(stats['variance'],5)),('Dimension',st.session_state.mode)]):
                 with col: metric_card(lab,str(val))
             if stats.get('geometry_warning'): st.warning(stats['geometry_warning'])
+            with st.expander('Advanced data QC · kiểm tra chất lượng dữ liệu',expanded=False):
+                qc=data_quality_summary(st.session_state.coords,st.session_state.values)
+                q1,q2,q3,q4=st.columns(4)
+                q1.metric('IQR outlier flags',f"{qc['iqr_outlier_count']:,}",'Chỉ cảnh báo, không tự xóa')
+                q2.metric('Duplicate locations merged',f"{int(stats.get('duplicates_averaged',0)):,}",'Theo bước chuẩn bị dữ liệu')
+                q3.metric('Unique locations',f"{qc['unique_locations']:,}")
+                q4.metric('Coefficient of variation',fmt(qc['coefficient_of_variation'],4))
+                hist=go.Figure(go.Histogram(x=st.session_state.values,nbinsx='auto',marker=dict(color='#167e9b',line=dict(color='white',width=1))))
+                hist.update_layout(title='Property distribution · QC view',xaxis_title=st.session_state.var_name,yaxis_title='Sample count')
+                st.plotly_chart(style_fig(hist,330),use_container_width=True,config={'displaylogo':False})
+                st.json(_json_safe(qc))
+                st.caption(qc['note'])
         with st.expander('Xem dữ liệu gốc'):
             st.dataframe(df.head(100),use_container_width=True,height=300)
 
@@ -651,7 +828,7 @@ with tabs[1]:
             screen=st.checkbox('Sàng lọc lag ít cặp khi FIT (không xóa dữ liệu gốc)',value=False)
             sparse=st.slider('Ngưỡng hỗ trợ tương đối (%)',5,100,30)/100
             plateau_tol=st.slider('Plateau stability tolerance (%)',5,40,16)/100
-        if st.button('TÍNH VARIOGRAM + AUTOFIT 5 MÔ HÌNH',type='primary',use_container_width=True):
+        if st.button('TÍNH VARIOGRAM + AUTOFIT 7 MÔ HÌNH',type='primary',use_container_width=True):
             try:
                 iso=variogram(coords,values,active,interval,min_pairs=int(min_pairs),estimator=estimator,vertical_scale=vertical_scale)
                 iso=screen_unstable_lags(iso,enabled=screen,relative_support=sparse)
@@ -663,11 +840,12 @@ with tabs[1]:
                     if coords.shape[1]==3:
                         dirs['Vertical']=variogram(coords,values,active,interval,min_pairs=int(min_pairs),estimator=estimator,vertical_scale=vertical_scale,direction='vertical',dip_tolerance=dip_tolerance)
                 empirical=estimate_empirical_sill(iso,tolerance=plateau_tol)
+                directional_summary=directional_range_summary(dirs,weight_mode) if dirs else None
                 st.session_state.pop('manual_fit',None); st.session_state.pop('selected_model',None)
-                st.session_state.update(iso=iso,directions=dirs,fits=fits,chosen_fit=fits[0],empirical=empirical,weight_mode=weight_mode,
+                st.session_state.update(iso=iso,directions=dirs,fits=fits,chosen_fit=fits[0],empirical=empirical,directional_summary=directional_summary,weight_mode=weight_mode,
                     lag_settings={'active_lag':active,'interval':interval,'min_pairs':int(min_pairs),'estimator':estimator,'weight_mode':weight_mode,'screen':screen,'sparse_ratio':sparse,'plateau_tolerance':plateau_tol,'vertical_scale':vertical_scale})
                 st.session_state.pop('grid',None); st.session_state.pop('cv_df',None)
-                st.success('Đã tính Variogram và tối ưu 5 mô hình.')
+                st.success('Đã tính Variogram và tối ưu 7 mô hình.')
             except Exception as exc: st.error(str(exc))
         iso=st.session_state.get('iso'); fits=st.session_state.get('fits')
         if iso is not None and fits:
@@ -695,6 +873,18 @@ with tabs[1]:
                         with col:
                             label=f'{az:.0f}° · north azimuth' if isinstance(az,(int,float)) else str(az)
                             st.plotly_chart(make_direction_fig(tab,label,chosen,st.session_state.var_name),use_container_width=True,config={'displaylogo':False})
+                summary=st.session_state.get('directional_summary')
+                if summary and len(summary.get('table',[])):
+                    st.markdown('#### Geometric anisotropy · directional range diagnostics')
+                    st.dataframe(summary['table'].style.format(precision=5,na_rep='—'),use_container_width=True,hide_index=True)
+                    if summary.get('minor_major_ratio') is not None:
+                        a1,a2,a3=st.columns(3)
+                        a1.metric('Major azimuth',f"{summary['major_azimuth']:.1f}°",'Clockwise from North')
+                        a2.metric('Major effective range',fmt(summary['major_range'],5))
+                        a3.metric('Minor / major ratio',fmt(summary['minor_major_ratio'],4))
+                        rose=make_directional_rose(summary)
+                        if rose is not None: st.plotly_chart(rose,use_container_width=True,config={'displaylogo':False})
+                    st.caption(summary.get('note','Directional ranges are diagnostic candidates, not a jointly fitted anisotropic model.'))
             with st.expander('Model comparison · full AutoFit table',expanded=True):
                 st.dataframe(make_model_table(fits).style.format(precision=6,na_rep='—'),use_container_width=True,height=260)
                 st.caption('AutoFit sắp xếp theo weighted objective đã chọn; R², RSS, số lag và cảnh báo cần được đọc cùng nhau, không chỉ dựa vào một chỉ số.')
@@ -898,7 +1088,20 @@ with tabs[3]:
     coords=st.session_state.get('coords'); values=st.session_state.get('values'); fit=st.session_state.get('chosen_fit')
     if coords is None or fit is None: st.info('Cần chạy Variogram & AutoFit trước khi nội suy.')
     else:
-        method=st.selectbox('Interpolation method',['Ordinary Kriging','IDW'])
+        method_options=['Ordinary Kriging','IDW'] if fit.model=='Linear' else ['Ordinary Kriging','Simple Kriging','IDW']
+        method=st.selectbox('Interpolation method',method_options)
+        aniso_info=st.session_state.get('directional_summary') or {}
+        default_az=float(aniso_info.get('major_azimuth') or 0.0)
+        default_ratio=float(aniso_info.get('minor_major_ratio') or 1.0)
+        anisotropy_azimuth=None; anisotropy_ratio=1.0; use_anisotropy=False
+        if coords.shape[1]>=2:
+            use_anisotropy=st.checkbox('Apply geometric anisotropy to the search metric',value=bool(aniso_info.get('minor_major_ratio')))
+            if use_anisotropy:
+                ac1,ac2=st.columns(2)
+                with ac1: anisotropy_azimuth=st.number_input('Major direction azimuth (° from North)',0.0,180.0,float(default_az),step=5.0)
+                with ac2: anisotropy_ratio=st.slider('Minor / major range ratio',0.1,1.0,float(np.clip(default_ratio,0.1,1.0)),0.05)
+                st.caption('The minor-axis coordinate is scaled by 1 / ratio for distance calculations. Map axes and reported coordinates remain in original units; search radius uses the effective metric.')
+        st.session_state.kriging_anisotropy={'enabled':bool(use_anisotropy),'azimuth':anisotropy_azimuth,'ratio':float(anisotropy_ratio)}
         nbh=st.slider('Number of neighbors',3,min(40,len(values)),min(12,len(values)))
         power=st.number_input('IDW power',0.5,5.0,2.0,0.25)
         radius_txt=st.text_input('Search radius (để trống = không giới hạn)','')
@@ -924,51 +1127,42 @@ with tabs[3]:
             nx=st.slider('Grid NX',20,160,90,10); ny=st.slider('Grid NY',20,160,90,10)
             if st.button('RUN 2D KRIGING / IDW',type='primary'):
                 with st.spinner('Đang nội suy lưới 2D...'):
-                    try: st.session_state.grid=create_map(coords,values,fit,nx=nx,ny=ny,neighbors=nbh,method=method,power=power,max_radius=radius)
+                    try: st.session_state.grid=create_map(coords,values,fit,nx=nx,ny=ny,neighbors=nbh,method=method,power=power,max_radius=radius,anisotropy_azimuth=anisotropy_azimuth,anisotropy_ratio=anisotropy_ratio)
                     except Exception as exc: st.error(str(exc))
             if st.session_state.get('grid') is not None:
-                xx,yy,pred,sd=st.session_state.grid
-                f=go.Figure(go.Contour(x=xx[0,:],y=yy[:,0],z=pred,colorscale=PALETTE[palette_name],ncontours=35,connectgaps=False,colorbar=dict(title=st.session_state.var_name),contours=dict(showlines=True),line=dict(width=.35),hovertemplate='X=%{x:.4g}<br>Y=%{y:.4g}<br>Estimate=%{z:.5g}<extra></extra>'))
-                f.add_trace(go.Scatter(x=coords[:,0],y=coords[:,1],mode='markers',name='Observed samples',marker=dict(size=6,color='white',line=dict(color='#172b4d',width=1))))
-                f.update_layout(title=f'2D {method} · {st.session_state.var_name}',xaxis_title=st.session_state.coordinate_names[0],yaxis_title=st.session_state.coordinate_names[1],yaxis_scaleanchor='x',yaxis_scaleratio=1)
-                st.plotly_chart(style_fig(f,620),use_container_width=True)
-                if np.isfinite(sd).any():
-                    u=go.Figure(go.Contour(x=xx[0,:],y=yy[:,0],z=sd,colorscale='Magma',ncontours=30,colorbar=dict(title='Estimation SD'),connectgaps=False))
-                    u.add_trace(go.Scatter(x=coords[:,0],y=coords[:,1],mode='markers',marker=dict(size=5,color='white',line=dict(color='#172b4d',width=.8)),name='Samples'))
-                    u.update_layout(title='Kriging estimation uncertainty',xaxis_title=st.session_state.coordinate_names[0],yaxis_title=st.session_state.coordinate_names[1],yaxis_scaleanchor='x',yaxis_scaleratio=1)
-                    st.plotly_chart(style_fig(u,500),use_container_width=True)
-                else: st.info('IDW không cung cấp kriging estimation SD.')
+                st.markdown('#### High-resolution 2D maps')
+                st.caption('Contour rendering uses display-only interpolation; the exported grid values remain unchanged.')
+                fig2d=visual.plot_map(coords,values,st.session_state.grid,st.session_state.var_name,palette=palette_name,mode='Smooth',lines=True)
+                fig2d.set_dpi(190)
+                st.pyplot(fig2d,use_container_width=True)
+                if not np.isfinite(st.session_state.grid[3]).any(): st.info('IDW không cung cấp kriging estimation SD.')
         else:
             nx=st.slider('Grid NX',4,35,14); ny=st.slider('Grid NY',4,35,14); nz=st.slider('Grid NZ',3,20,8)
             zscale=st.number_input('Vertical distance scale (Z)',0.01,100.0,float(st.session_state.get('lag_settings',{}).get('vertical_scale',1.0)),0.1)
             st.caption(f'Tổng số voxel: {nx*ny*nz:,}. Lưới lớn hơn cần nhiều tài nguyên máy chủ hơn.')
             if st.button('RUN XYZ 3D VOLUME',type='primary'):
                 with st.spinner('Đang tính thể tích XYZ 3D...'):
-                    try: st.session_state.grid=create_volume(coords,values,fit,nx=nx,ny=ny,nz=nz,neighbors=nbh,method=method,power=power,max_radius=radius,vertical_scale=zscale)
+                    try: st.session_state.grid=create_volume(coords,values,fit,nx=nx,ny=ny,nz=nz,neighbors=nbh,method=method,power=power,max_radius=radius,vertical_scale=zscale,anisotropy_azimuth=anisotropy_azimuth,anisotropy_ratio=anisotropy_ratio)
                     except Exception as exc: st.error(str(exc))
             if st.session_state.get('grid') is not None:
                 xx,yy,zz,pred,sd=st.session_state.grid
-                ii,jj,kk=(np.array(pred.shape)//2).astype(int)
-                slice_defs=[('XY',xx[:,:,kk],yy[:,:,kk],pred[:,:,kk],xx[:,0,kk],yy[0,:,kk]),
-                            ('XZ',xx[:,jj,:],zz[:,jj,:],pred[:,jj,:],xx[:,jj,0],zz[0,jj,:]),
-                            ('YZ',yy[ii,:,:],zz[ii,:,:],pred[ii,:,:],yy[ii,:,0],zz[ii,0,:])]
-                slice_cols=st.columns(3)
-                for col,(title,xm,ym,zm,xaxis,yaxis) in zip(slice_cols,slice_defs):
-                    with col:
-                        sf=go.Figure(go.Contour(x=xaxis,y=yaxis,z=zm.T,colorscale=PALETTE[palette_name],ncontours=22,showscale=False,connectgaps=False))
-                        sf.update_layout(title=f'{title} orthogonal section',xaxis_title=title[0],yaxis_title=title[1],margin=dict(l=35,r=8,t=45,b=35),height=330)
-                        st.plotly_chart(style_fig(sf,330),use_container_width=True)
-                xyz=np.column_stack([xx.ravel(),yy.ravel(),zz.ravel()]); vv=pred.ravel(); ok=np.isfinite(vv)
-                if ok.sum()==0:
-                    st.warning('Không có voxel hợp lệ trong vùng tìm kiếm. Hãy tăng bán kính hoặc số điểm lân cận.')
-                elif ok.sum()>6000:
-                    ids=np.linspace(0,ok.sum()-1,6000).astype(int); xyz=xyz[ok][ids]; vv=vv[ok][ids]
-                else: xyz=xyz[ok]; vv=vv[ok]
-                if len(vv):
-                    iso3=go.Figure(go.Isosurface(x=xyz[:,0],y=xyz[:,1],z=xyz[:,2],value=vv,colorscale=PALETTE[palette_name],isomin=float(np.nanpercentile(vv,25)),isomax=float(np.nanpercentile(vv,90)),surface_count=5,caps=dict(x_show=False,y_show=False,z_show=False),opacity=.42,colorbar=dict(title=st.session_state.var_name)))
+                st.markdown('#### Smooth XYZ volume visualization')
+                st.caption('The 3D renderer uses the actual XYZ grid. Orthogonal slices and isosurfaces are visualization layers; the voxel table remains the numerical result.')
+                slice_fig=visual.plot_volume_slices(st.session_state.grid,st.session_state.var_name,palette=palette_name,mode='Smooth',lines=True)
+                slice_fig.set_dpi(190)
+                st.pyplot(slice_fig,use_container_width=True)
+                volume_fig=visual.plot_volume_3d(st.session_state.grid,coords,values,st.session_state.var_name,mode='Smooth',percentile=65)
+                volume_fig.set_dpi(180)
+                st.pyplot(volume_fig,use_container_width=True)
+                if np.all(np.isfinite(pred)) and pred.size<=25000 and np.ptp(pred)>0:
+                    iso3=go.Figure(go.Isosurface(x=xx.ravel(),y=yy.ravel(),z=zz.ravel(),value=pred.ravel(),colorscale=PALETTE[palette_name],isomin=float(np.nanpercentile(pred,25)),isomax=float(np.nanpercentile(pred,90)),surface_count=5,caps=dict(x_show=False,y_show=False,z_show=False),opacity=.24,colorbar=dict(title=st.session_state.var_name)))
                     iso3.add_trace(go.Scatter3d(x=coords[:,0],y=coords[:,1],z=coords[:,2],mode='markers',name='Observed samples',marker=dict(size=3,color='#182b49')))
-                    iso3.update_layout(title='XYZ 3D isosurface · observed samples',scene=dict(xaxis_title='X',yaxis_title='Y',zaxis_title='Z'),height=680,margin=dict(l=0,r=0,t=60,b=0),template='plotly_white')
+                    iso3.update_layout(title='Interactive XYZ isosurface · observed samples',scene=dict(xaxis_title='X',yaxis_title='Y',zaxis_title='Z',aspectmode='data'),height=680,margin=dict(l=0,r=0,t=60,b=0),template='plotly_white')
                     st.plotly_chart(iso3,use_container_width=True)
+                elif not np.isfinite(pred).any():
+                    st.warning('Không có voxel hợp lệ trong vùng tìm kiếm. Hãy tăng bán kính hoặc số điểm lân cận.')
+                else:
+                    st.info('Interactive isosurface yêu cầu lưới đầy đủ không có voxel thiếu; các mặt cắt và volume view vẫn khả dụng.')
 
 with tabs[4]:
     st.markdown('<div class="section-head">Trend & search neighborhood</div><div class="section-sub">Tách xu hướng quy mô lớn khỏi phần dư; đánh giá chất lượng mô hình và xác định các mẫu hỗ trợ quanh vị trí mục tiêu.</div>',unsafe_allow_html=True)
@@ -1057,6 +1251,7 @@ with tabs[4]:
                     'Maximum neighbors',1,min(50,len(values)),min(12,len(values)),
                     key='neigh_max_neighbors'
                 )
+                balanced_search=st.checkbox('Balanced sector / octant search',value=True,help='Ưu tiên phân bố mẫu theo các hướng quanh điểm mục tiêu để tránh chọn quá nhiều mẫu cùng một phía.')
                 neighborhood_scale=1.0
                 if coords.shape[1]==3:
                     neighborhood_scale=st.number_input(
@@ -1070,37 +1265,37 @@ with tabs[4]:
             )
         if run_search:
             try:
-                search_coords=coords.copy()
                 search_target=np.asarray(target,dtype=float).copy()
-                if coords.shape[1]==3:
-                    search_coords[:,2]*=neighborhood_scale
-                    search_target[2]*=neighborhood_scale
-                tree=cKDTree(search_coords)
-                dist,idx=tree.query(
-                    search_target,k=min(max_neighbors,len(values)),
-                    distance_upper_bound=radius
-                )
-                dist=np.atleast_1d(dist); idx=np.atleast_1d(idx)
-                ok=np.isfinite(dist)&(idx<len(values))
+                kriging_aniso=st.session_state.get('kriging_anisotropy',{})
+                search_az=kriging_aniso.get('azimuth') if kriging_aniso.get('enabled') else None
+                search_ratio=float(kriging_aniso.get('ratio',1.0)) if kriging_aniso.get('enabled') else 1.0
+                if balanced_search:
+                    idx,dist,sectors=balanced_neighbor_search(coords,search_target,k=min(max_neighbors,len(values)),radius=radius,vertical_scale=neighborhood_scale,anisotropy_azimuth=search_az,anisotropy_ratio=search_ratio)
+                    ok=np.ones(len(idx),dtype=bool)
+                else:
+                    search_coords=_metric_coords(coords,neighborhood_scale,search_az,search_ratio)
+                    search_target_metric=_metric_coords(search_target.reshape(1,-1),neighborhood_scale,search_az,search_ratio)[0]
+                    tree=cKDTree(search_coords)
+                    dist,idx=tree.query(search_target_metric,k=min(max_neighbors,len(values)),distance_upper_bound=radius)
+                    dist=np.atleast_1d(dist); idx=np.atleast_1d(idx)
+                    ok=np.isfinite(dist)&(idx<len(values))
+                    sectors=np.full(len(idx),'Nearest',dtype=object)
                 if ok.any():
-                    tab=pd.DataFrame({
-                        'Sample ID':idx[ok]+1,'Distance':dist[ok],
-                        'Property':values[idx[ok]]
-                    })
+                    tab=pd.DataFrame({'Sample ID':idx[ok]+1,'Distance':dist[ok],'Sector':sectors[ok],'Property':values[idx[ok]]})
                     for j,nm in enumerate(names):
                         tab[nm]=coords[idx[ok],j]
                     st.session_state.neighborhood=tab.sort_values('Distance').reset_index(drop=True)
                     st.session_state.neighborhood_meta={
                         'target':np.asarray(target,dtype=float).tolist(),
                         'radius':float(radius),'vertical_scale':float(neighborhood_scale),
-                        'max_neighbors':int(max_neighbors)
+                        'max_neighbors':int(max_neighbors),'balanced':bool(balanced_search),'anisotropy_azimuth':search_az,'anisotropy_ratio':search_ratio
                     }
                 else:
                     st.session_state.neighborhood=pd.DataFrame()
                     st.session_state.neighborhood_meta={
                         'target':np.asarray(target,dtype=float).tolist(),
                         'radius':float(radius),'vertical_scale':float(neighborhood_scale),
-                        'max_neighbors':int(max_neighbors)
+                        'max_neighbors':int(max_neighbors),'balanced':bool(balanced_search),'anisotropy_azimuth':search_az,'anisotropy_ratio':search_ratio
                     }
             except Exception as exc:
                 st.error(f'Không thể tìm kiếm lân cận: {exc}')
@@ -1119,7 +1314,8 @@ with tabs[4]:
                 with r3: metric_card('Mean distance',fmt(mean_distance,5),'Trung bình các mẫu được chọn')
                 with r4: metric_card('Nearest / radius',f'{coverage:.1f}%','Mức sử dụng bán kính')
                 spatial_neigh,distance_neigh=make_neighborhood_figs(
-                    coords,values,meta['target'],tab,meta['radius'],st.session_state.var_name
+                    coords,values,meta['target'],tab,meta['radius'],st.session_state.var_name,
+                    anisotropy_azimuth=meta.get('anisotropy_azimuth'),anisotropy_ratio=float(meta.get('anisotropy_ratio',1.0)),vertical_scale=float(meta.get('vertical_scale',1.0))
                 )
                 map_col,dist_col=st.columns([1.18,0.82],gap='large')
                 with map_col:
@@ -1155,34 +1351,41 @@ with tabs[5]:
     if coords is None or fit is None: st.info('Cần chạy Variogram & AutoFit trước.')
     else:
         neighbors=st.slider('CV neighbors',3,min(40,len(values)),min(12,len(values)),key='cv_nbh')
-        cv_method=st.selectbox('CV method',['Ordinary Kriging','IDW'],key='cv_method')
+        cv_methods=['Ordinary Kriging','IDW'] if fit.model=='Linear' else ['Ordinary Kriging','Simple Kriging','IDW']
+        cv_method=st.selectbox('CV method',cv_methods,key='cv_method')
         if st.button('RUN LEAVE-ONE-OUT CROSS-VALIDATION',type='primary',use_container_width=True):
             with st.spinner('Đang chạy LOOCV...'):
                 try:
-                    cv,metrics=leave_one_out(coords,values,fit,neighbors=neighbors,method=cv_method,vertical_scale=st.session_state.get('lag_settings',{}).get('vertical_scale',1.0))
+                    ka=st.session_state.get('kriging_anisotropy',{})
+                    cv,metrics=leave_one_out(coords,values,fit,neighbors=neighbors,method=cv_method,vertical_scale=st.session_state.get('lag_settings',{}).get('vertical_scale',1.0),anisotropy_azimuth=ka.get('azimuth') if ka.get('enabled') else None,anisotropy_ratio=float(ka.get('ratio',1.0)) if ka.get('enabled') else 1.0)
                     st.session_state.cv_df=cv; st.session_state.cv_metrics=metrics
                 except Exception as exc: st.error(str(exc))
         if st.session_state.get('cv_metrics'):
             met=st.session_state.cv_metrics
-            cols=st.columns(5)
-            for col,(lab,val) in zip(cols,[('N',met['n']),('ME',fmt(met['ME'],5)),('MAE',fmt(met['MAE'],5)),('RMSE',fmt(met['RMSE'],5)),('Predictive R²',fmt(met['R2_predict'],5))]):
+            cols=st.columns(4)
+            for col,(lab,val) in zip(cols,[('N',met['n']),('ME',fmt(met['ME'],5)),('MAE',fmt(met['MAE'],5)),('RMSE',fmt(met['RMSE'],5))]):
+                with col: metric_card(lab,str(val))
+            cols=st.columns(4)
+            for col,(lab,val) in zip(cols,[('Predictive R²',fmt(met['R2_predict'],5)),('Correlation',fmt(met.get('Correlation'),5)),('Mean standardized error',fmt(met.get('Mean_standardized_error'),5)),('RMS standardized error',fmt(met.get('RMS_standardized_error'),5))]):
                 with col: metric_card(lab,str(val))
             cv=st.session_state.cv_df
-            fig=go.Figure()
-            fig.add_trace(go.Scatter(x=cv.observed,y=cv.predicted,mode='markers',marker=dict(size=8,color='#0e9f9a',line=dict(color='white',width=1)),name='LOOCV samples'))
-            lo=float(np.nanmin([cv.observed.min(),cv.predicted.min()])); hi=float(np.nanmax([cv.observed.max(),cv.predicted.max()]))
-            fig.add_trace(go.Scatter(x=[lo,hi],y=[lo,hi],mode='lines',line=dict(color='#e39a2b',dash='dash'),name='1:1 reference'))
-            fig.update_layout(title='Cross-validation · predicted vs observed',xaxis_title='Observed',yaxis_title='Predicted')
-            st.plotly_chart(style_fig(fig,460),use_container_width=True)
+            cvfig=visual.cv_figure(cv,met); cvfig.set_dpi(190)
+            st.pyplot(cvfig,use_container_width=True)
+            st.caption('For Kriging, RMS standardized error near 1 and mean standardized error near 0 are useful calibration checks; interpret them together with bias, RMSE and spatial residual patterns. IDW does not provide kriging standard deviations.')
             with st.expander('LOOCV records'): st.dataframe(cv,use_container_width=True)
-        st.markdown('#### Download analysis package')
+        st.markdown('#### Save project and download analysis package')
+        try:
+            project_bytes=json.dumps(build_project_payload(),ensure_ascii=False,indent=2).encode('utf-8')
+            st.download_button('SAVE / DOWNLOAD PROJECT (.JSON)',data=project_bytes,file_name='VARIOGRAM_LAB_V5_PROJECT.json',mime='application/json',use_container_width=True)
+        except Exception as exc:
+            st.caption(f'Project export unavailable: {exc}')
         if st.button('BUILD RESULT PACKAGE',type='primary'):
             try:
-                st.session_state.analysis_summary={'dataset':st.session_state.get('dataset_title'),'variable':st.session_state.get('var_name'),'mode':st.session_state.get('mode'),'statistics':st.session_state.get('stats'),'lag_settings':st.session_state.get('lag_settings'),'selected_model':fit.dictionary(),'cross_validation':st.session_state.get('cv_metrics'),'notes':'Independent V4.1 engine. Confirm coordinate assignments and geostatistical assumptions before interpreting.'}
+                st.session_state.analysis_summary={'dataset':st.session_state.get('dataset_title'),'variable':st.session_state.get('var_name'),'mode':st.session_state.get('mode'),'statistics':st.session_state.get('stats'),'lag_settings':st.session_state.get('lag_settings'),'selected_model':fit.dictionary(),'cross_validation':st.session_state.get('cv_metrics'),'directional_anisotropy':st.session_state.get('directional_summary'),'kriging_anisotropy':st.session_state.get('kriging_anisotropy'),'notes':'Independent V5 VIP engine. Confirm coordinate assignments and geostatistical assumptions before using results.'}
                 st.session_state.export_bytes=build_export_zip()
                 st.success('Đã đóng gói kết quả.')
             except Exception as exc: st.error(str(exc))
         if st.session_state.get('export_bytes'):
             st.download_button('⬇ DOWNLOAD VARIOGRAM RESULTS (.ZIP)',data=st.session_state.export_bytes,file_name='VARIOGRAM_LAB_WEB_RESULTS.zip',mime='application/zip',use_container_width=True)
 
-st.markdown('<div style="margin-top:24px;padding:12px 2px;border-top:1px solid #e1e8f0;color:#7b8798;font-size:11px">VARIOGRAM LAB WEB · Independent geostatistics implementation · Always validate coordinate mapping, variogram assumptions and cross-validation before using results in engineering decisions.</div>',unsafe_allow_html=True)
+st.markdown('<div style="margin-top:24px;padding:12px 2px;border-top:1px solid #e1e8f0;color:#7b8798;font-size:11px">VARIOGRAM LAB WEB · V5 VIP · Independent geostatistics implementation · Always validate coordinate mapping, variogram assumptions and cross-validation before using results in engineering decisions.</div>',unsafe_allow_html=True)

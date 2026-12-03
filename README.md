@@ -1,10 +1,11 @@
 # VARIOGRAM LAB WEB
 
-**Public Web Edition · VARIOGRAM LAB V4.1 engine · Hybrid scientific interface**
+**Public Web Edition · VARIOGRAM LAB V5 VIP · Hybrid scientific interface**
 
-A browser-based geostatistics workspace for experimental variography, AutoFit,
-anisotropy diagnostics, kriging/IDW, 1D depth profiles, 2D maps, XYZ 3D volumes,
-spatial trends, neighborhood search, and cross-validation.
+A browser-based geostatistics workspace for experimental variography, robust estimators,
+seven-model AutoFit, directional anisotropy diagnostics, Ordinary/Simple Kriging and IDW,
+1D depth profiles, smooth 2D maps, XYZ 3D volumes, spatial trends, balanced neighborhood
+search, cross-validation, reusable projects and publication-quality exports.
 
 > This is an independent implementation. It is not GS+ software and does not
 > claim byte-for-byte equivalence with undocumented GS+ algorithms or defaults.
@@ -25,10 +26,11 @@ The selected **Hybrid** design combines:
 2. Select the data dimension: 1D Depth, 2D XY, or true 3D XYZ.
 3. Explicitly map coordinate columns and the property variable.
 4. Calculate experimental isotropic and directional variograms.
-5. Compare five candidate models: Linear, Spherical, Exponential, Gaussian, and Pure Nugget.
-6. Review AutoFit metrics and warnings; optionally apply a manual fit.
-7. Inspect anisotropy, kriging/IDW maps or XYZ volume, trend, and search neighborhood.
-8. Run leave-one-out cross-validation and download the result ZIP.
+5. Compare seven candidate models: Linear, Spherical, Exponential, Gaussian, Matérn 3/2, Matérn 5/2, and Pure Nugget. Choose Classical, Cressie–Hawkins robust, or Dowd median experimental estimators.
+6. Review AutoFit metrics, AICc/BIC diagnostics and warnings; optionally apply a manual fit.
+7. Inspect directional effective ranges and approximate geometric anisotropy. Run Ordinary Kriging, Simple Kriging, or IDW with optional anisotropic distance scaling.
+8. Inspect high-resolution 2D maps, smooth XYZ orthogonal slices/3D volume, trend diagnostics, and balanced sector/octant neighborhoods.
+9. Run leave-one-out cross-validation with standardized-error diagnostics. Save/reopen JSON projects or export a ZIP with printable HTML report, formatted Excel workbook, high-resolution figures and CSV outputs.
 
 ## Run locally on Windows
 
@@ -69,10 +71,10 @@ Run:
 ```powershell
 python -m pip install -r requirements-dev.txt
 python -m unittest discover -s tests -v
-python -m py_compile streamlit_app.py variogram_core.py visual_v4.py las_join_wellpath.py
+python -m py_compile streamlit_app.py variogram_core.py visual_v4.py advanced_v5.py reporting_v5.py las_join_wellpath.py
 ```
 
-The V4.1 numerical-engine suite contains 36 unit tests, using synthetic public fixtures.
+The V5 numerical-engine and diagnostics suite uses synthetic public fixtures and checks robust estimators, Matérn effective ranges, Simple Kriging, anisotropic distance transforms, balanced neighborhoods and report exports.
 The engine suite is run before packaging. The full hosted Streamlit UI still needs a
 browser smoke test after deployment.
 
@@ -83,8 +85,11 @@ browser smoke test after deployment.
   fabricate a Z coordinate from a property column.
 - A model sill, sample variance, and empirical plateau candidate are different
   quantities and are shown separately.
-- AutoFit ranks models using the selected objective; inspect RSS/objective, R²,
-  lag support, parameter warnings, and geological plausibility together.
+- AutoFit ranks models using the selected weighted objective. AICc and BIC are supplementary diagnostics based on unweighted RSS; inspect them with R², lag support, parameter warnings and geological plausibility.
+- Dowd robust median semivariance is calibrated to the Gaussian-increment scale. For very large pair clouds, the estimator uses a deterministic per-lag sample cap to bound memory.
+- Matérn 3/2 and Matérn 5/2 ranges are parameterized as the distance where the structured component reaches 95% of its sill.
+- Simple Kriging uses the mean of the prepared sample set as its known global mean. Linear variograms do not define a finite sill and are therefore not accepted by Simple Kriging.
+- Directional range summaries are approximate diagnostics from the azimuths actually calculated; they are not a joint anisotropic covariance fit. Validate the azimuth and ratio before applying them to kriging.
 - A stable-looking curve does not by itself prove stationarity or isotropy.
 - Visual smoothing changes display rendering only. It does not change empirical
   semivariances, fitted parameters, kriging estimates, or cross-validation values.
@@ -118,6 +123,9 @@ VARIOGRAM_LAB_WEB/
 ├── streamlit_app.py
 ├── variogram_core.py
 ├── visual_v4.py
+├── advanced_v5.py
+├── reporting_v5.py
+├── CHANGELOG.md
 ├── las_join_wellpath.py
 ├── requirements.txt
 ├── requirements-dev.txt

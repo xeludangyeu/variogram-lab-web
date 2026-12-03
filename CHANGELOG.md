@@ -1,0 +1,33 @@
+# Changelog
+
+## V5 VIP
+
+### Visual diagnostics
+- Added high-resolution, masked contour rendering for 2D interpolation.
+- Added smooth XYZ orthogonal slices and a section-based 3D volume renderer.
+- Added interactive XYZ isosurfaces when the calculated volume is complete.
+- Added directional continuity rose, spatial trend residual diagnostics, and anisotropic search ellipses/ellipsoids.
+- Added high-resolution figures to the export package.
+
+### Geostatistical methods
+- Added Dowd robust median experimental variogram estimation.
+- Added Matérn 3/2 and Matérn 5/2 models, normalized to 95% structured sill at the reported effective range.
+- Added Simple Kriging using a known global mean from the prepared sample set; LOOCV recalculates the mean from each training fold.
+- Added optional geometric anisotropy to the Kriging distance metric.
+- Added directional effective-range summaries and approximate major azimuth / minor-to-major range ratio.
+- Added AICc/BIC supplementary model diagnostics and standardized cross-validation metrics.
+- Added balanced 1D half-space, 2D sector, and 3D octant neighborhood selection.
+- Added data-quality flags for IQR outliers and duplicate locations; samples are not silently removed.
+
+### Project and reporting
+- Added JSON project save/load.
+- Added formatted multi-sheet Excel workbook export.
+- Added a self-contained printable HTML report with embedded figures.
+- Expanded ZIP export with project JSON, summary, CSV files, Excel workbook, HTML report and high-resolution figures.
+- Added automated tests for V5 numerical, neighborhood and reporting features.
+
+### Scientific limitations
+- This is an independent implementation, not GS+ software and not a claim of exact numerical parity with GS+.
+- Directional range summaries are approximate diagnostics from the sampled azimuths, not a jointly fitted anisotropic covariance model.
+- Visual smoothing affects rendering only and does not modify computed variograms or interpolation estimates.
+- Simple Kriging requires a finite-sill variogram; Linear models are not accepted.

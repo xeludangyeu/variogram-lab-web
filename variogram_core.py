@@ -21,7 +21,7 @@ from scipy.spatial import cKDTree
 from scipy.spatial.distance import pdist, cdist
 from scipy.stats import norm, rankdata
 
-MODEL_NAMES = ('Linear', 'Spherical', 'Exponential', 'Gaussian', 'Pure Nugget')
+MODEL_NAMES = ('Linear', 'Spherical', 'Exponential', 'Gaussian', 'Matern 3/2', 'Matern 5/2', 'Pure Nugget')
 DIRECTIONS = (0.0, 45.0, 90.0, 135.0)
 
 
@@ -283,10 +283,11 @@ def prepare_depth(dataset, depth_col, property_col, transform='Gốc (không bi�
 
 def create_profile(coords,z,fit,*,nx=300,neighbors=12,method='Ordinary Kriging',power=2.,max_radius=None):
     if not 10<=nx<=300 or neighbors<3: raise ValueError('Grid NX 10–300; Neighbors >=3.')
-    if method not in ('Ordinary Kriging','IDW') or power<=0: raise ValueError('Phương pháp hoặc IDW power không hợp lệ.')
+    if method not in ('Ordinary Kriging','Simple Kriging','IDW') or power<=0: raise ValueError('Phương pháp hoặc IDW power không hợp lệ.')
     depth=np.linspace(coords[:,0].min(),coords[:,0].max(),nx)
     tree=cKDTree(coords)
-    result=np.asarray([_kriging_at(np.array([d]),coords,z,tree,fit,neighbors,method,power,max_radius) for d in depth])
+    global_mean=float(np.mean(z))
+    result=np.asarray([_kriging_at(np.array([d]),coords,z,tree,fit,neighbors,method,power,max_radius,global_mean) for d in depth])
     return depth,result[:,0],result[:,1]
 
 
@@ -299,6 +300,33 @@ def _scaled_coords(coords: np.ndarray, vertical_scale: float = 1.0) -> np.ndarra
     result=coords.copy()
     if coords.shape[1]==3:
         result[:,2] *= vertical_scale
+    return result
+
+
+def _metric_coords(coords: np.ndarray, vertical_scale: float = 1.0,
+                   anisotropy_azimuth: Optional[float] = None,
+                   anisotropy_ratio: float = 1.0) -> np.ndarray:
+    """Transform coordinates into the effective distance metric.
+
+    Azimuth is clockwise from North. ``anisotropy_ratio`` is minor/major
+    continuity range (0 < ratio <= 1); the minor coordinate is scaled by 1/ratio.
+    The input coordinates and all reported map axes remain in physical units.
+    """
+    result=_scaled_coords(coords,vertical_scale)
+    if not np.isfinite(anisotropy_ratio) or not (0 < anisotropy_ratio <= 1):
+        raise ValueError('Anisotropy ratio phải nằm trong (0, 1].')
+    if anisotropy_azimuth is None:
+        if anisotropy_ratio < 1.0:
+            raise ValueError('Cần nhập major azimuth khi anisotropy ratio < 1.')
+        return result
+    if result.shape[1] < 2:
+        raise ValueError('Geometric anisotropy yêu cầu tọa độ XY.')
+    theta=np.radians(float(anisotropy_azimuth))
+    x=result[:,0].copy(); y=result[:,1].copy()
+    major=x*np.sin(theta)+y*np.cos(theta)
+    minor=x*np.cos(theta)-y*np.sin(theta)
+    result[:,0]=major
+    result[:,1]=minor/anisotropy_ratio
     return result
 
 
@@ -335,6 +363,8 @@ def variogram(coords: np.ndarray, z: np.ndarray, active_lag: float,
         raise ValueError('Angle/Dip tolerance phải trong (0,90].')
     if direction not in ('all','horizontal','vertical'):
         raise ValueError('Direction phải là all/horizontal/vertical.')
+    if estimator not in ('Classical', 'Cressie-Hawkins (robust)', 'Dowd (robust median)'):
+        raise ValueError('Estimator chưa hỗ trợ: ' + str(estimator))
     scaled = _scaled_coords(coords,vertical_scale)
     n_bins=max(1,int(math.floor(active_lag / interval+1e-9)))
     if n_bins>2000:
@@ -342,6 +372,10 @@ def variogram(coords: np.ndarray, z: np.ndarray, active_lag: float,
     cnt=np.zeros(n_bins,dtype=np.int64)
     dist_sum=np.zeros(n_bins);sqdiff_sum=np.zeros(n_bins)
     rootdiff_sum=np.zeros(n_bins)
+    # Dowd uses the median absolute increment. A deterministic cap prevents
+    # unbounded memory use for very large pair clouds; small datasets are exact.
+    dowd_values=[[] for _ in range(n_bins)] if estimator=='Dowd (robust median)' else None
+    dowd_sample_cap=200000
     for i in range(len(scaled)-1):
         delta=scaled[i+1:]-scaled[i]
         d=np.linalg.norm(delta,axis=1)
@@ -370,6 +404,17 @@ def variogram(coords: np.ndarray, z: np.ndarray, active_lag: float,
         sqdiff_sum+=np.bincount(binid,weights=difference*difference,minlength=n_bins)
         if estimator=='Cressie-Hawkins (robust)':
             rootdiff_sum+=np.bincount(binid,weights=np.sqrt(np.abs(difference)),minlength=n_bins)
+        elif estimator=='Dowd (robust median)':
+            absolute=np.abs(difference)
+            for b in np.unique(binid):
+                bucket=dowd_values[int(b)]
+                room=dowd_sample_cap-len(bucket)
+                if room>0:
+                    values_b=absolute[binid==b]
+                    if len(values_b)>room:
+                        stride=max(1,int(np.ceil(len(values_b)/room)))
+                        values_b=values_b[::stride][:room]
+                    bucket.extend(values_b.tolist())
     n=cnt.astype(float)
     mean_h=np.divide(dist_sum,n,out=np.full(n_bins,np.nan),where=n>0)
     semivar=np.divide(0.5*sqdiff_sum,n,out=np.full(n_bins,np.nan),where=n>0)
@@ -377,6 +422,14 @@ def variogram(coords: np.ndarray, z: np.ndarray, active_lag: float,
         root_mean=np.divide(rootdiff_sum,n,out=np.full(n_bins,np.nan),where=n>0)
         denominator=0.457+0.494/np.maximum(n,1)+0.045/np.maximum(n,1)**2
         semivar=0.5*root_mean**4/denominator
+    elif estimator=='Dowd (robust median)':
+        # For Gaussian increments, median(|ΔZ|)=0.67448975*sqrt(2γ).
+        # This calibration makes the estimator comparable in scale to γ(h).
+        calibration=2.0*(0.6744897501960817**2)
+        semivar=np.asarray([
+            (float(np.median(v))**2/calibration) if len(v) else np.nan
+            for v in dowd_values
+        ],dtype=float)
     df=pd.DataFrame({'lag_id':np.arange(1,n_bins+1),
                      'lag_from':np.arange(n_bins)*interval,
                      'lag_to':np.minimum(np.arange(1,n_bins+1)*interval,active_lag),
@@ -518,7 +571,8 @@ def model_gamma(h, model: str, nugget: float, sill: Optional[float] = None,
                 effective_range: Optional[float] = None,
                 slope: Optional[float] = None):
     """Effective range follows GS+: spherical=A0, exponential=3*A0,
-    Gaussian=sqrt(3)*A0, each approximate 95% of sill at range.
+    Gaussian=sqrt(3)*A0, each approximate 95% of sill at range. Matérn 3/2
+    and 5/2 use normalized effective ranges at the same 95% sill threshold.
     Linear has no finite sill/range; slope is gamma per unit separation.
     """
     h = np.asarray(h, dtype=float)
@@ -540,6 +594,15 @@ def model_gamma(h, model: str, nugget: float, sill: Optional[float] = None,
             part = -np.expm1(-3.0*v)
         elif model == 'Gaussian':
             part = -np.expm1(-3.0*v**2)
+        elif model == 'Matern 3/2':
+            q = 2.7388714566919155 * v
+            correlation = (1.0 + np.sqrt(3.0)*q) * np.exp(-np.sqrt(3.0)*q)
+            part = 1.0 - correlation
+        elif model == 'Matern 5/2':
+            q = 2.6469004546668544 * v
+            root5q = np.sqrt(5.0)*q
+            correlation = (1.0 + root5q + root5q**2/3.0) * np.exp(-root5q)
+            part = 1.0 - correlation
         else:
             raise ValueError(f'Mô hình chưa hỗ trợ: {model}')
         y = nugget + c*part
@@ -562,14 +625,14 @@ def evaluate_fit(df: pd.DataFrame, model: str, nugget: float,
     ss_total = float(np.dot(actual-actual.mean(), actual-actual.mean()))
     r2 = 1-rss/ss_total if ss_total > 0 else (1.0 if rss < 1e-24 else float('nan'))
     proportion = None
-    if model in ('Spherical','Exponential','Gaussian') and sill and sill > 0:
+    if model in ('Spherical','Exponential','Gaussian','Matern 3/2','Matern 5/2') and sill and sill > 0:
         proportion = max(0.0, (sill-nugget)/sill)
     if model == 'Pure Nugget':
         proportion = 0.0
     if model == 'Linear' and (slope or 0.) == 0:
         proportion = 0.0
     warning = ''
-    if model in ('Spherical','Exponential','Gaussian') and effective_range is not None:
+    if model in ('Spherical','Exponential','Gaussian','Matern 3/2','Matern 5/2') and effective_range is not None:
         width = float(np.median(df['lag_to'] - df['lag_from']))
         if effective_range < width:
             warning = 'Range nhỏ hơn bề rộng một lớp lag; khó xác định chính xác Range.'
@@ -684,7 +747,7 @@ def fit_manual(df: pd.DataFrame, model: str, nugget: float,
                slope: Optional[float], weight_mode: str = 'Không trọng số') -> Fit:
     if not math.isfinite(nugget) or nugget < 0:
         raise ValueError('Nugget phải là số không âm.')
-    if model in ('Spherical','Exponential','Gaussian'):
+    if model in ('Spherical','Exponential','Gaussian','Matern 3/2','Matern 5/2'):
         if sill is None or sill < nugget:
             raise ValueError('Sill phải >= Nugget.')
         if effective_range is None or effective_range <= 0:
@@ -701,7 +764,15 @@ def fit_manual(df: pd.DataFrame, model: str, nugget: float,
 def _kriging_at(xy: np.ndarray, coords: np.ndarray, z: np.ndarray,
                 tree: cKDTree, fit: Fit, neighbors: int,
                 method: str = 'Ordinary Kriging', power: float = 2.0,
-                max_radius: Optional[float] = None) -> tuple[float,float]:
+                max_radius: Optional[float] = None,
+                known_mean: Optional[float] = None) -> tuple[float,float]:
+    """Estimate at one location using IDW, Ordinary Kriging or Simple Kriging.
+
+    Simple Kriging uses the global known mean supplied by the calling workflow
+    and the covariance implied by a bounded variogram model.
+    """
+    if method not in ('IDW','Ordinary Kriging','Simple Kriging'):
+        raise ValueError('Phương pháp nội suy chưa hỗ trợ: '+str(method))
     if max_radius is not None and max_radius > 0:
         indices = tree.query_ball_point(xy, r=max_radius)
         if not indices:
@@ -722,6 +793,25 @@ def _kriging_at(xy: np.ndarray, coords: np.ndarray, z: np.ndarray,
         weights = 1/np.maximum(d, 1e-12)**power
         weights /= weights.sum()
         return float(np.dot(weights,observed)), np.nan
+    if method == 'Simple Kriging':
+        if fit.model == 'Linear':
+            raise ValueError('Simple Kriging yêu cầu mô hình variogram có sill hữu hạn; Linear không phù hợp.')
+        total_sill = float(fit.sill) if fit.sill is not None else max(float(fit.nugget), 1e-12)
+        mean = float(known_mean) if known_mean is not None else float(np.mean(observed))
+        pair_dist = cdist(selected, selected)
+        covariance = total_sill - model_gamma(
+            pair_dist,fit.model,fit.nugget,fit.sill,fit.range_,fit.slope
+        )
+        covariance_to_target = total_sill - model_gamma(
+            d,fit.model,fit.nugget,fit.sill,fit.range_,fit.slope
+        )
+        try:
+            weights = np.linalg.solve(covariance,covariance_to_target)
+        except np.linalg.LinAlgError:
+            weights = np.linalg.lstsq(covariance,covariance_to_target,rcond=1e-10)[0]
+        value = mean + float(np.dot(weights,observed-mean))
+        variance = total_sill - float(np.dot(weights,covariance_to_target))
+        return value, float(np.sqrt(max(variance,0.0)))
     if len(indices)<3:
         return np.nan, np.nan
     n = len(indices)
@@ -745,37 +835,58 @@ def _kriging_at(xy: np.ndarray, coords: np.ndarray, z: np.ndarray,
 def create_map(coords: np.ndarray, z: np.ndarray, fit: Fit,
                *, nx: int = 55, ny: int = 55, margin: float = 0.05,
                neighbors: int = 12, method: str = 'Ordinary Kriging',
-               power: float = 2.0, max_radius: Optional[float] = None):
+               power: float = 2.0, max_radius: Optional[float] = None,
+               anisotropy_azimuth: Optional[float] = None,
+               anisotropy_ratio: float = 1.0):
     if not (10 <= nx <= 300 and 10 <= ny <= 300):
         raise ValueError('nx, ny trong khoảng 10..300.')
     if neighbors < 3:
         raise ValueError('Số điểm lân cận phải >=3.')
-    if method not in ('IDW','Ordinary Kriging'):
-        raise ValueError('Chỉ hỗ trợ Ordinary Kriging hoặc IDW.')
+    if method not in ('IDW','Ordinary Kriging','Simple Kriging'):
+        raise ValueError('Phương pháp chưa hỗ trợ.')
+    coords=np.asarray(coords,dtype=float); z=np.asarray(z,dtype=float)
+    if coords.ndim!=2 or coords.shape[1]!=2 or len(coords)!=len(z):
+        raise ValueError('Bản đồ 2D yêu cầu tọa độ XY và thuộc tính có cùng số mẫu.')
     xmin,xmax = float(np.min(coords[:,0])),float(np.max(coords[:,0]))
     ymin,ymax = float(np.min(coords[:,1])),float(np.max(coords[:,1]))
     wx = max(xmax-xmin,1e-9); wy = max(ymax-ymin,1e-9)
     xx,yy = np.meshgrid(np.linspace(xmin-margin*wx,xmax+margin*wx,nx),
                         np.linspace(ymin-margin*wy,ymax+margin*wy,ny))
-    tree = cKDTree(coords)
-    res = [_kriging_at(p,coords,z,tree,fit,neighbors,method,power,max_radius)
-           for p in np.column_stack((xx.ravel(),yy.ravel()))]
+    metric_coords=_metric_coords(coords,anisotropy_azimuth=anisotropy_azimuth,
+                                 anisotropy_ratio=anisotropy_ratio)
+    metric_queries=_metric_coords(np.column_stack((xx.ravel(),yy.ravel())),
+                                  anisotropy_azimuth=anisotropy_azimuth,
+                                  anisotropy_ratio=anisotropy_ratio)
+    tree = cKDTree(metric_coords)
+    global_mean=float(np.mean(z))
+    res = [_kriging_at(q,metric_coords,z,tree,fit,neighbors,method,power,max_radius,global_mean)
+           for q in metric_queries]
     estimate=np.array([v[0] for v in res]).reshape(xx.shape)
     sd=np.array([v[1] for v in res]).reshape(xx.shape)
     return xx,yy,estimate,sd
 
-
 def leave_one_out(coords: np.ndarray, z: np.ndarray, fit: Fit,
                   neighbors: int = 12, method: str = 'Ordinary Kriging',
-                  power: float = 2.0, vertical_scale: float = 1.0, max_radius: Optional[float] = None):
+                  power: float = 2.0, vertical_scale: float = 1.0,
+                  max_radius: Optional[float] = None,
+                  anisotropy_azimuth: Optional[float] = None,
+                  anisotropy_ratio: float = 1.0):
     if len(coords) < 6:
         raise ValueError('Cần >=6 mẫu để kiểm định chéo.')
+    if method not in ('IDW','Ordinary Kriging','Simple Kriging'):
+        raise ValueError('Phương pháp kiểm định chéo chưa hỗ trợ.')
     records = []
-    scaled_coords=_scaled_coords(coords,vertical_scale)
+    metric_coords=_metric_coords(
+        coords,vertical_scale,anisotropy_azimuth,anisotropy_ratio
+    )
     for i in range(len(z)):
         mask = np.arange(len(z)) != i
-        est,sd = _kriging_at(scaled_coords[i],scaled_coords[mask],z[mask],cKDTree(scaled_coords[mask]),
-                             fit,neighbors,method,power,max_radius)
+        fold_mean=float(np.mean(z[mask]))
+        est,sd = _kriging_at(
+            metric_coords[i],metric_coords[mask],z[mask],
+            cKDTree(metric_coords[mask]),fit,neighbors,method,power,
+            max_radius,fold_mean
+        )
         records.append((i+1,*[float(v) for v in coords[i]],float(z[i]),est,sd))
     column_names=(['id','depth'] if coords.shape[1]==1 else ['id','x','y'])+(['zcoord'] if coords.shape[1]==3 else [])+['observed','predicted','std_estimate']
     df=pd.DataFrame(records,columns=column_names)
@@ -785,11 +896,36 @@ def leave_one_out(coords: np.ndarray, z: np.ndarray, fit: Fit,
     err=valid['predicted']-valid['observed']
     obs=valid['observed'].to_numpy()
     pred=valid['predicted'].to_numpy()
-    metrics={'n':len(valid),'ME':float(err.mean()),
-             'MAE':float(np.abs(err).mean()),
-             'RMSE':float(np.sqrt(np.mean(err**2))),
-             'R2_predict':float(1-np.sum((pred-obs)**2)/np.sum((obs-obs.mean())**2))
-                          if np.sum((obs-obs.mean())**2)>0 else float('nan')}
+    mse=float(np.mean(err**2))
+    metrics={
+        'n':len(valid),
+        'ME':float(err.mean()),
+        'MAE':float(np.abs(err).mean()),
+        'MSE':mse,
+        'RMSE':float(np.sqrt(mse)),
+        'R2_predict':float(1-np.sum((pred-obs)**2)/np.sum((obs-obs.mean())**2))
+                     if np.sum((obs-obs.mean())**2)>0 else float('nan'),
+        'Correlation':float(np.corrcoef(obs,pred)[0,1])
+                      if len(valid)>1 and np.std(obs)>0 and np.std(pred)>0 else float('nan'),
+    }
+    if len(valid)>1:
+        slope,intercept=np.polyfit(obs,pred,1)
+        metrics['Regression_slope']=float(slope)
+        metrics['Regression_intercept']=float(intercept)
+    else:
+        metrics['Regression_slope']=float('nan')
+        metrics['Regression_intercept']=float('nan')
+    sd=valid['std_estimate'].to_numpy(float)
+    ok=np.isfinite(sd)&(sd>0)
+    if ok.any():
+        standardized=err.to_numpy(float)[ok]/sd[ok]
+        metrics['Mean_standardized_error']=float(np.mean(standardized))
+        metrics['RMS_standardized_error']=float(np.sqrt(np.mean(standardized**2)))
+        metrics['Standardized_n']=int(ok.sum())
+    else:
+        metrics['Mean_standardized_error']=float('nan')
+        metrics['RMS_standardized_error']=float('nan')
+        metrics['Standardized_n']=0
     return df,metrics
 
 
@@ -937,7 +1073,9 @@ def create_volume(coords: np.ndarray, z: np.ndarray, fit: Fit,
                   margin: float = 0.0, neighbors: int = 12,
                   method: str = 'Ordinary Kriging', power: float = 2.,
                   max_radius: Optional[float] = None,
-                  vertical_scale: float = 1.0):
+                  vertical_scale: float = 1.0,
+                  anisotropy_azimuth: Optional[float] = None,
+                  anisotropy_ratio: float = 1.0):
     """Genuine XYZ volume interpolation on 3D grid, without fabricating Zcoord."""
     coords=np.asarray(coords,dtype=float)
     if coords.ndim!=2 or coords.shape[1]!=3:
@@ -950,7 +1088,7 @@ def create_volume(coords: np.ndarray, z: np.ndarray, fit: Fit,
         raise ValueError('Tổng số ô lưới 3D vượt 25.000; giảm NX,NY,NZ để tránh treo giao diện.')
     if neighbors<3:
         raise ValueError('Cần >=3 điểm lân cận.')
-    if method not in ('Ordinary Kriging','IDW'):
+    if method not in ('Ordinary Kriging','Simple Kriging','IDW'):
         raise ValueError('Phương pháp chưa hỗ trợ.')
     axes=[]
     for axis, num in enumerate((nx,ny,nz)):
@@ -959,10 +1097,11 @@ def create_volume(coords: np.ndarray, z: np.ndarray, fit: Fit,
         axes.append(np.linspace(mi-ext,ma+ext,num))
     xx,yy,zz=np.meshgrid(*axes,indexing='ij')
     physical=np.column_stack([xx.ravel(),yy.ravel(),zz.ravel()])
-    scaled_coords=_scaled_coords(coords,vertical_scale)
-    scaled_queries=_scaled_coords(physical,vertical_scale)
+    scaled_coords=_metric_coords(coords,vertical_scale,anisotropy_azimuth,anisotropy_ratio)
+    scaled_queries=_metric_coords(physical,vertical_scale,anisotropy_azimuth,anisotropy_ratio)
     tree=cKDTree(scaled_coords)
-    results=[_kriging_at(q,scaled_coords,z,tree,fit,neighbors,method,power,max_radius)
+    global_mean=float(np.mean(z))
+    results=[_kriging_at(q,scaled_coords,z,tree,fit,neighbors,method,power,max_radius,global_mean)
              for q in scaled_queries]
     estimation=np.array([t[0] for t in results],dtype=float).reshape(xx.shape)
     uncertainty=np.array([t[1] for t in results],dtype=float).reshape(xx.shape)

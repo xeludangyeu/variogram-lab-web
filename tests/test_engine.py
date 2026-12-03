@@ -102,14 +102,23 @@ class MathematicalTests(unittest.TestCase):
         _, coords, z, _ = load_xy()
         a = variogram(coords, z, 8000, 500, estimator="Classical")
         b = variogram(coords, z, 8000, 500, estimator="Cressie-Hawkins (robust)")
+        c = variogram(coords, z, 8000, 500, estimator="Dowd (robust median)")
         self.assertEqual(int(a["pairs"].sum()), int(b["pairs"].sum()))
+        self.assertEqual(int(a["pairs"].sum()), int(c["pairs"].sum()))
         self.assertTrue(np.all(np.isfinite(b.loc[b.pairs > 0, "semivariance"])))
+        self.assertTrue(np.all(np.isfinite(c.loc[c.pairs > 0, "semivariance"])))
 
     def test_anisotropy_map_symmetry(self):
         _, coords, z, _ = load_xy()
         arr, pairs, edges = variogram_surface(coords, z, 8000, 21)
         self.assertTrue(np.allclose(np.nan_to_num(arr), np.nan_to_num(np.flip(arr))))
         self.assertTrue(np.array_equal(pairs, np.flip(pairs)))
+
+    def test_matern_effective_range_is_95_percent_sill(self):
+        for model in ("Matern 3/2", "Matern 5/2"):
+            gamma = model_gamma(np.array([0.0, 100.0]), model, 1.0, 11.0, 100.0)
+            self.assertAlmostEqual(gamma[0], 0.0)
+            self.assertAlmostEqual(gamma[1], 10.5, places=5)
 
 
 class PracticalFitTests(unittest.TestCase):
@@ -118,10 +127,11 @@ class PracticalFitTests(unittest.TestCase):
         active, interval = default_lags(self.coords)
         self.iso = variogram(self.coords, self.z, active, interval, min_pairs=3)
 
-    def test_autofit_returns_five_candidate_models(self):
+    def test_autofit_returns_seven_candidate_models(self):
         fits = fit_all(self.iso)
-        self.assertEqual(len(fits), 5)
-        self.assertEqual({f.model for f in fits}, {"Linear", "Spherical", "Exponential", "Gaussian", "Pure Nugget"})
+        expected = {"Linear", "Spherical", "Exponential", "Gaussian", "Matern 3/2", "Matern 5/2", "Pure Nugget"}
+        self.assertEqual(len(fits), 7)
+        self.assertEqual({f.model for f in fits}, expected)
         self.assertTrue(all(np.isfinite(f.rss) for f in fits))
 
     def test_fit_objectives_are_sorted_and_finite(self):
@@ -155,6 +165,24 @@ class PracticalFitTests(unittest.TestCase):
         cv, metrics = leave_one_out(self.coords, self.z, best, neighbors=8)
         self.assertEqual(len(cv), 48)
         self.assertTrue(np.isfinite(metrics["RMSE"]))
+        self.assertIn("Correlation", metrics)
+        self.assertIn("RMS_standardized_error", metrics)
+
+    def test_simple_kriging_and_geometric_anisotropy(self):
+        bounded = next(f for f in fit_all(self.iso) if f.range_ is not None)
+        xx, yy, estimate, sd = create_map(
+            self.coords, self.z, bounded, nx=10, ny=10, neighbors=8,
+            method="Simple Kriging", anisotropy_azimuth=35.0, anisotropy_ratio=0.6
+        )
+        self.assertEqual(estimate.shape, (10, 10))
+        self.assertTrue(np.isfinite(estimate).all())
+        self.assertTrue(np.isfinite(sd).all())
+        cv, metrics = leave_one_out(
+            self.coords, self.z, bounded, neighbors=8, method="Simple Kriging",
+            anisotropy_azimuth=35.0, anisotropy_ratio=0.6
+        )
+        self.assertEqual(len(cv), 48)
+        self.assertGreater(metrics["Standardized_n"], 0)
 
 
 if __name__ == "__main__":

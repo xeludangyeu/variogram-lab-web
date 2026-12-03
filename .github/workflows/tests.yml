@@ -12,4 +12,4 @@ jobs:
           python-version: '3.11'
       - run: python -m pip install -r requirements-dev.txt
       - run: python -m unittest discover -s tests -v
-      - run: python -m py_compile streamlit_app.py variogram_core.py
+      - run: python -m py_compile streamlit_app.py variogram_core.py visual_v4.py advanced_v5.py reporting_v5.py las_join_wellpath.py
