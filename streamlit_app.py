@@ -803,7 +803,7 @@ with tabs[0]:
                 q2.metric('Duplicate locations merged',f"{int(stats.get('duplicates_averaged',0)):,}",'Theo bước chuẩn bị dữ liệu')
                 q3.metric('Unique locations',f"{qc['unique_locations']:,}")
                 q4.metric('Coefficient of variation',fmt(qc['coefficient_of_variation'],4))
-                hist=go.Figure(go.Histogram(x=qc_values,nbinsx='auto',marker=dict(color='#167e9b',line=dict(color='white',width=1))))
+                hist=go.Figure(go.Histogram(x=qc_values,marker=dict(color='#167e9b',line=dict(color='white',width=1))))
                 hist.update_layout(title='Property distribution · QC view',xaxis_title=st.session_state.var_name,yaxis_title='Sample count')
                 st.plotly_chart(style_fig(hist,330),use_container_width=True,config={'displaylogo':False})
                 st.json(_json_safe(qc))
