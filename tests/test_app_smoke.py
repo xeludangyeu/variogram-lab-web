@@ -15,7 +15,7 @@ class StreamlitAppSmokeTests(unittest.TestCase):
 
     def test_qc_reads_values_as_a_session_state_key_not_mapping_method(self):
         source = (ROOT / "streamlit_app.py").read_text(encoding="utf-8")
-        self.assertNotRegex(source, r"st\\.session_state\\.values\\b")
+        self.assertNotIn("st.session_state.values", source)
 
     def test_data_quality_summary_validates_numeric_arrays(self):
         import numpy as np
