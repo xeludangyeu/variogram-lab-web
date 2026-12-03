@@ -263,6 +263,248 @@ def make_trend(coords, values, degree=1):
     ssr=float(np.sum(residual**2)); sst=float(np.sum((values-values.mean())**2))
     return fitted,residual,dict(R2=1-ssr/sst if sst>0 else np.nan,RMSE=float(np.sqrt(np.mean(residual**2))),coefficients=beta.tolist())
 
+def make_trend_diagnostic_figs(coords, values, fitted, residual, var_name):
+    """Create a spatial residual view and compact residual diagnostics."""
+    coords=np.asarray(coords,float); values=np.asarray(values,float)
+    fitted=np.asarray(fitted,float); residual=np.asarray(residual,float)
+    n=len(values); limit=max(float(np.nanmax(np.abs(residual))),1e-12)
+    colorscale=[[0,'#315b9b'],[0.5,'#f7f9fc'],[1,'#c65b55']]
+    custom=np.column_stack((values,fitted,residual))
+
+    if coords.shape[1]==1:
+        order=np.argsort(coords[:,0])
+        spatial=go.Figure()
+        spatial.add_trace(go.Scatter(
+            x=coords[:,0],y=values,mode='markers',name='Observed samples',
+            marker=dict(size=9,color='#8294ad',line=dict(color='white',width=1)),
+            customdata=custom,
+            hovertemplate='Depth=%{x:.5g}<br>Observed=%{customdata[0]:.5g}<br>Trend=%{customdata[1]:.5g}<br>Residual=%{customdata[2]:.5g}<extra></extra>'
+        ))
+        spatial.add_trace(go.Scatter(
+            x=coords[order,0],y=fitted[order],mode='lines',name='Fitted trend',
+            line=dict(color='#d28b32',width=3),
+            hovertemplate='Depth=%{x:.5g}<br>Fitted trend=%{y:.5g}<extra></extra>'
+        ))
+        spatial.update_layout(title='Depth observations and fitted trend',xaxis_title='Depth',yaxis_title=var_name)
+    elif coords.shape[1]==2:
+        magnitude=np.abs(residual)/limit
+        spatial=go.Figure(go.Scatter(
+            x=coords[:,0],y=coords[:,1],mode='markers',name='Trend residuals',
+            marker=dict(
+                size=8+7*magnitude,color=residual,colorscale=colorscale,
+                cmin=-limit,cmax=limit,cmid=0,
+                line=dict(color='white',width=1.1),
+                colorbar=dict(title='Residual',thickness=13,len=.78,outlinewidth=0)
+            ),
+            customdata=custom,
+            hovertemplate='X=%{x:.5g}<br>Y=%{y:.5g}<br>Observed=%{customdata[0]:.5g}<br>Fitted=%{customdata[1]:.5g}<br>Residual=%{customdata[2]:.5g}<extra></extra>'
+        ))
+        spatial.update_layout(
+            title='Spatial distribution of trend residuals',
+            xaxis_title='Coordinate X',yaxis_title='Coordinate Y',
+            yaxis_scaleanchor='x',yaxis_scaleratio=1
+        )
+    else:
+        spatial=go.Figure(go.Scatter3d(
+            x=coords[:,0],y=coords[:,1],z=coords[:,2],mode='markers',
+            name='3D trend residuals',
+            marker=dict(
+                size=5+4*np.abs(residual)/limit,color=residual,
+                colorscale=colorscale,cmin=-limit,cmax=limit,cmid=0,
+                line=dict(color='white',width=.5),
+                colorbar=dict(title='Residual',thickness=13,len=.78,outlinewidth=0)
+            ),
+            customdata=custom,
+            hovertemplate='X=%{x:.5g}<br>Y=%{y:.5g}<br>Z=%{z:.5g}<br>Observed=%{customdata[0]:.5g}<br>Fitted=%{customdata[1]:.5g}<br>Residual=%{customdata[2]:.5g}<extra></extra>'
+        ))
+        spatial.update_layout(
+            title='XYZ spatial distribution of trend residuals',
+            scene=dict(xaxis_title='X',yaxis_title='Y',zaxis_title='Z',aspectmode='data')
+        )
+
+    spatial.update_layout(
+        paper_bgcolor='rgba(0,0,0,0)',plot_bgcolor='#fbfdff',
+        font=dict(family='DM Sans, sans-serif',color='#233550',size=11),
+        margin=dict(l=42,r=18,t=58,b=48),
+        hoverlabel=dict(bgcolor='#10213d',font_color='white'),
+        legend=dict(orientation='h',y=1.12,x=.02)
+    )
+    spatial.update_xaxes(showgrid=True,gridcolor='rgba(148,163,184,.18)',zeroline=False)
+    if coords.shape[1] != 3:
+        spatial.update_yaxes(showgrid=True,gridcolor='rgba(148,163,184,.18)',zeroline=False)
+
+    diag=make_subplots(
+        rows=1,cols=2,
+        subplot_titles=('Residual vs fitted value','Residual distribution'),
+        horizontal_spacing=.16
+    )
+    diag.add_trace(go.Scatter(
+        x=fitted,y=residual,mode='markers',
+        marker=dict(size=8,color='#287f9b',opacity=.82,line=dict(color='white',width=.8)),
+        customdata=np.column_stack((values,np.arange(1,n+1))),
+        hovertemplate='Fitted=%{x:.5g}<br>Residual=%{y:.5g}<br>Observed=%{customdata[0]:.5g}<br>Sample #%{customdata[1]:.0f}<extra></extra>',
+        name='Residuals'
+    ),row=1,col=1)
+    diag.add_hline(y=0,line_dash='dash',line_color='#c65b55',line_width=1.4,row=1,col=1)
+    diag.add_trace(go.Histogram(
+        x=residual,nbinsx=max(8,min(28,int(np.sqrt(max(n,1))*2))),
+        marker=dict(color='#5d8fc7',line=dict(color='white',width=1)),
+        name='Frequency',hovertemplate='Residual range=%{x}<br>Count=%{y}<extra></extra>'
+    ),row=1,col=2)
+    diag.add_vline(x=0,line_dash='dash',line_color='#c65b55',line_width=1.4,row=1,col=2)
+    diag.update_layout(
+        barmode='overlay',showlegend=False,
+        paper_bgcolor='rgba(0,0,0,0)',plot_bgcolor='#fbfdff',
+        font=dict(family='DM Sans, sans-serif',color='#233550',size=10),
+        margin=dict(l=42,r=16,t=54,b=48),
+        hoverlabel=dict(bgcolor='#10213d',font_color='white')
+    )
+    diag.update_xaxes(showgrid=True,gridcolor='rgba(148,163,184,.18)')
+    diag.update_yaxes(showgrid=True,gridcolor='rgba(148,163,184,.18)')
+    diag.update_xaxes(title_text='Fitted value',row=1,col=1)
+    diag.update_yaxes(title_text='Residual',row=1,col=1)
+    diag.update_xaxes(title_text='Residual',row=1,col=2)
+    diag.update_yaxes(title_text='Frequency',row=1,col=2)
+    return spatial,diag
+
+
+def make_neighborhood_figs(coords, values, target, tab, radius, var_name):
+    """Visualize the exact selected neighborhood and its effective distances."""
+    coords=np.asarray(coords,float); target=np.asarray(target,float)
+    ids=tab['Sample ID'].to_numpy(int)-1
+    selected=coords[ids]; labels=[f"#{i+1}" for i in ids]
+    distances=tab['Distance'].to_numpy(float)
+
+    if coords.shape[1]==1:
+        order=np.argsort(coords[:,0])
+        spatial=go.Figure()
+        spatial.add_vrect(
+            x0=target[0]-radius,x1=target[0]+radius,
+            fillcolor='rgba(36,87,214,.08)',line_width=0,
+            annotation_text='Search radius',annotation_position='top left'
+        )
+        spatial.add_trace(go.Scatter(
+            x=coords[:,0],y=values,mode='markers',name='All samples',
+            marker=dict(size=7,color='#c4cfdd',line=dict(color='white',width=.6)),
+            hovertemplate='Depth=%{x:.5g}<br>Property=%{y:.5g}<extra></extra>'
+        ))
+        spatial.add_trace(go.Scatter(
+            x=selected[:,0],y=values[ids],mode='markers+text',name='Selected neighbors',
+            text=labels,textposition='top center',
+            marker=dict(size=11,color=distances,colorscale='Blues',showscale=False,line=dict(color='white',width=1.2)),
+            customdata=np.column_stack((distances,ids+1)),
+            hovertemplate='Sample #%{customdata[1]:.0f}<br>Depth=%{x:.5g}<br>Property=%{y:.5g}<br>Distance=%{customdata[0]:.5g}<extra></extra>'
+        ))
+        spatial.add_vline(x=target[0],line_dash='dash',line_color='#c65b55',line_width=1.6)
+        spatial.update_layout(title='Depth search neighborhood',xaxis_title='Depth',yaxis_title=var_name)
+    elif coords.shape[1]==2:
+        spatial=go.Figure()
+        spatial.add_shape(
+            type='circle',xref='x',yref='y',
+            x0=target[0]-radius,x1=target[0]+radius,
+            y0=target[1]-radius,y1=target[1]+radius,
+            line=dict(color='#d28b32',width=1.6,dash='dash'),
+            fillcolor='rgba(210,139,50,.035)'
+        )
+        spatial.add_trace(go.Scatter(
+            x=coords[:,0],y=coords[:,1],mode='markers',name='All samples',
+            marker=dict(size=7,color='#c4cfdd',opacity=.72,line=dict(color='white',width=.5)),
+            hovertemplate='X=%{x:.5g}<br>Y=%{y:.5g}<extra></extra>'
+        ))
+        connector_x=[];connector_y=[]
+        for point in selected:
+            connector_x.extend([target[0],point[0],None])
+            connector_y.extend([target[1],point[1],None])
+        spatial.add_trace(go.Scatter(
+            x=connector_x,y=connector_y,mode='lines',name='Target-to-neighbor',
+            line=dict(color='rgba(36,87,214,.35)',width=1.2),hoverinfo='skip'
+        ))
+        spatial.add_trace(go.Scatter(
+            x=selected[:,0],y=selected[:,1],mode='markers+text',
+            name='Selected neighbors',text=labels,textposition='top center',
+            marker=dict(size=12,color=distances,colorscale='Blues',showscale=True,
+                        colorbar=dict(title='Distance',thickness=11,len=.7,outlinewidth=0),
+                        line=dict(color='white',width=1.2)),
+            customdata=np.column_stack((distances,values[ids],ids+1)),
+            hovertemplate='Sample #%{customdata[2]:.0f}<br>X=%{x:.5g}<br>Y=%{y:.5g}<br>Property=%{customdata[1]:.5g}<br>Distance=%{customdata[0]:.5g}<extra></extra>'
+        ))
+        spatial.add_trace(go.Scatter(
+            x=[target[0]],y=[target[1]],mode='markers',name='Target location',
+            marker=dict(size=16,color='#c65b55',symbol='star',line=dict(color='white',width=1.2)),
+            hovertemplate='Target X=%{x:.5g}<br>Target Y=%{y:.5g}<extra></extra>'
+        ))
+        spatial.update_layout(
+            title='XY search geometry · selected samples',
+            xaxis_title='Coordinate X',yaxis_title='Coordinate Y',
+            yaxis_scaleanchor='x',yaxis_scaleratio=1
+        )
+    else:
+        spatial=go.Figure()
+        spatial.add_trace(go.Scatter3d(
+            x=coords[:,0],y=coords[:,1],z=coords[:,2],mode='markers',
+            name='All samples',marker=dict(size=3,color='#b9c5d4',opacity=.34),
+            hovertemplate='X=%{x:.5g}<br>Y=%{y:.5g}<br>Z=%{z:.5g}<extra></extra>'
+        ))
+        line_x=[];line_y=[];line_z=[]
+        for point in selected:
+            line_x.extend([target[0],point[0],None])
+            line_y.extend([target[1],point[1],None])
+            line_z.extend([target[2],point[2],None])
+        spatial.add_trace(go.Scatter3d(
+            x=line_x,y=line_y,z=line_z,mode='lines',name='Target-to-neighbor',
+            line=dict(color='rgba(36,87,214,.45)',width=3),hoverinfo='skip'
+        ))
+        spatial.add_trace(go.Scatter3d(
+            x=selected[:,0],y=selected[:,1],z=selected[:,2],
+            mode='markers',name='Selected neighbors',
+            marker=dict(size=6,color=distances,colorscale='Blues',showscale=True,
+                        colorbar=dict(title='Effective distance',thickness=11,len=.7)),
+            customdata=np.column_stack((distances,values[ids],ids+1)),
+            hovertemplate='Sample #%{customdata[2]:.0f}<br>X=%{x:.5g}<br>Y=%{y:.5g}<br>Z=%{z:.5g}<br>Property=%{customdata[1]:.5g}<br>Effective distance=%{customdata[0]:.5g}<extra></extra>'
+        ))
+        spatial.add_trace(go.Scatter3d(
+            x=[target[0]],y=[target[1]],z=[target[2]],mode='markers',
+            name='Target location',
+            marker=dict(size=8,color='#c65b55',symbol='diamond',line=dict(color='white',width=1))
+        ))
+        spatial.update_layout(
+            title='XYZ search neighborhood',
+            scene=dict(xaxis_title='X',yaxis_title='Y',zaxis_title='Z',aspectmode='data')
+        )
+
+    spatial.update_layout(
+        paper_bgcolor='rgba(0,0,0,0)',plot_bgcolor='#fbfdff',
+        font=dict(family='DM Sans, sans-serif',color='#233550',size=10),
+        margin=dict(l=38,r=18,t=58,b=44),
+        hoverlabel=dict(bgcolor='#10213d',font_color='white'),
+        legend=dict(orientation='h',y=1.12,x=.02)
+    )
+    spatial.update_xaxes(showgrid=True,gridcolor='rgba(148,163,184,.18)')
+    if coords.shape[1] != 3:
+        spatial.update_yaxes(showgrid=True,gridcolor='rgba(148,163,184,.18)')
+
+    distance=go.Figure(go.Bar(
+        x=distances,y=labels,orientation='h',
+        marker=dict(
+            color=distances,colorscale='Blues',
+            line=dict(color='white',width=.8)
+        ),
+        customdata=np.column_stack((ids+1,values[ids])),
+        hovertemplate='Sample #%{customdata[0]:.0f}<br>Distance=%{x:.5g}<br>Property=%{customdata[1]:.5g}<extra></extra>'
+    ))
+    distance.update_layout(
+        title='Neighbor ranking · nearest first',
+        xaxis_title='Effective distance',yaxis_title='Sample ID',
+        yaxis=dict(autorange='reversed'),
+        paper_bgcolor='rgba(0,0,0,0)',plot_bgcolor='#fbfdff',
+        font=dict(family='DM Sans, sans-serif',color='#233550',size=10),
+        margin=dict(l=48,r=16,t=58,b=44),showlegend=False
+    )
+    distance.update_xaxes(showgrid=True,gridcolor='rgba(148,163,184,.18)')
+    distance.update_yaxes(showgrid=False)
+    return spatial,distance
+
+
 def build_export_zip():
     buf=io.BytesIO()
     with zipfile.ZipFile(buf,'w',zipfile.ZIP_DEFLATED) as zf:
@@ -729,65 +971,183 @@ with tabs[3]:
                     st.plotly_chart(iso3,use_container_width=True)
 
 with tabs[4]:
-    st.markdown('<div class="section-head">Trend & search neighborhood</div><div class="section-sub">Tách xu hướng quy mô lớn khỏi phần dư; kiểm tra các mẫu đóng góp quanh vị trí quan tâm.</div>',unsafe_allow_html=True)
+    st.markdown('<div class="section-head">Trend & search neighborhood</div><div class="section-sub">Tách xu hướng quy mô lớn khỏi phần dư; đánh giá chất lượng mô hình và xác định các mẫu hỗ trợ quanh vị trí mục tiêu.</div>',unsafe_allow_html=True)
     coords=st.session_state.get('coords'); values=st.session_state.get('values')
-    if coords is None: st.info('Hãy chuẩn bị dữ liệu ở tab 01.')
+    if coords is None:
+        st.info('Hãy chuẩn bị dữ liệu ở tab 01.')
     else:
-        deg=st.radio('Trend polynomial degree',[1,2],horizontal=True)
-        if st.button('FIT SPATIAL TREND',type='primary'):
+        st.markdown('### 01 · Spatial trend analysis')
+        trend_controls,trend_action=st.columns([1,1.15],gap='large')
+        with trend_controls:
+            deg=st.radio(
+                'Bậc đa thức xu hướng',
+                [1,2],horizontal=True,
+                format_func=lambda v:'Bậc 1 · tuyến tính' if v==1 else 'Bậc 2 · bậc hai'
+            )
+        with trend_action:
+            st.markdown('<div style="height:27px"></div>',unsafe_allow_html=True)
+            run_trend=st.button('FIT SPATIAL TREND',type='primary',use_container_width=True)
+        if run_trend:
             try:
                 fitted,resid,metrics=make_trend(coords,values,deg)
                 st.session_state.trend=(fitted,resid,metrics,deg)
-            except Exception as exc: st.error(str(exc))
+            except Exception as exc:
+                st.error(str(exc))
         if st.session_state.get('trend') is not None:
             fitted,resid,metrics,degree=st.session_state.trend
-            m1,m2,m3=st.columns(3)
-            m1.metric('Trend R²',fmt(metrics['R2'],5)); m2.metric('Residual RMSE',fmt(metrics['RMSE'],5)); m3.metric('Polynomial degree',degree)
-            if coords.shape[1]==1:
-                order=np.argsort(coords[:,0]); f=go.Figure()
-                f.add_trace(go.Scatter(x=coords[:,0],y=values,mode='markers',name='Observed',marker=dict(color='#0e9f9a',size=7)))
-                f.add_trace(go.Scatter(x=coords[order,0],y=fitted[order],mode='lines',name='Trend',line=dict(color='#e39a2b',width=3)))
-                f.update_layout(title='Depth trend',xaxis_title='Depth',yaxis_title=st.session_state.var_name)
-                st.plotly_chart(style_fig(f,440),use_container_width=True)
-            elif coords.shape[1]==2:
-                f=go.Figure(go.Scatter(x=coords[:,0],y=coords[:,1],mode='markers',marker=dict(color=resid,colorscale='RdBu',cmid=0,size=9,colorbar=dict(title='Residual')),name='Residual'))
-                f.update_layout(title='Spatial trend residuals',xaxis_title='X',yaxis_title='Y',yaxis_scaleanchor='x',yaxis_scaleratio=1)
-                st.plotly_chart(style_fig(f,500),use_container_width=True)
-            else:
-                f=go.Figure(go.Scatter3d(x=coords[:,0],y=coords[:,1],z=coords[:,2],mode='markers',marker=dict(color=resid,colorscale='RdBu',cmid=0,size=5,colorbar=dict(title='Residual')),name='3D residuals'))
-                f.update_layout(title='XYZ trend residuals',scene=dict(xaxis_title='X',yaxis_title='Y',zaxis_title='Z'),height=600,template='plotly_white',margin=dict(l=0,r=0,t=55,b=0))
-                st.plotly_chart(f,use_container_width=True)
-            with st.expander('Trend coefficients'): st.json(metrics['coefficients'])
-        st.markdown('#### Search neighborhood')
-        defaults=np.median(coords,axis=0)
-        target=[]
-        names=['Depth'] if coords.shape[1]==1 else (['X','Y'] if coords.shape[1]==2 else ['X','Y','Z'])
-        cols=st.columns(len(names))
-        for col,name,val in zip(cols,names,defaults):
-            with col: target.append(st.number_input(f'Target {name}',value=float(val),format='%.6g'))
-        neighborhood_scale=1.0
-        if coords.shape[1]==3:
-            neighborhood_scale=st.number_input('Vertical distance scale for search',0.01,100.0,float(st.session_state.get('lag_settings',{}).get('vertical_scale',1.0)),0.1)
-        radius=st.number_input('Search radius',min_value=0.000001,value=float(max(np.ptp(coords,axis=0).max()*.15,1e-5)),format='%.6g')
-        max_neighbors=st.slider('Maximum neighbors',3,min(50,len(values)),min(12,len(values)))
-        if st.button('FIND NEIGHBORING SAMPLES'):
-            search_coords=coords.copy(); search_target=np.asarray(target,dtype=float).copy()
-            if coords.shape[1]==3:
-                search_coords[:,2]*=neighborhood_scale; search_target[2]*=neighborhood_scale
-            tree=cKDTree(search_coords); dist,idx=tree.query(search_target,k=min(max_neighbors,len(values)),distance_upper_bound=radius)
-            dist=np.atleast_1d(dist); idx=np.atleast_1d(idx)
-            ok=np.isfinite(dist)&(idx<len(values))
-            if ok.any():
-                tab=pd.DataFrame({'Sample ID':idx[ok]+1,'Distance':dist[ok],'Property':values[idx[ok]]})
-                for j,nm in enumerate(names): tab[nm]=coords[idx[ok],j]
-                st.session_state.neighborhood=tab.sort_values('Distance')
-            else: st.session_state.neighborhood=pd.DataFrame()
-        if st.session_state.get('neighborhood') is not None:
-            tab=st.session_state.neighborhood
+            n=len(values); d=coords.shape[1]
+            parameter_count=1+d+(d*(d+1)//2 if degree==2 else 0)
+            adjusted_r2=(
+                1-(1-metrics['R2'])*(n-1)/(n-parameter_count)
+                if n>parameter_count and np.isfinite(metrics['R2']) else np.nan
+            )
+            m1,m2,m3,m4=st.columns(4)
+            with m1: metric_card('Trend R²',fmt(metrics['R2'],5),'Mức độ giải thích biến thiên')
+            with m2: metric_card('Adjusted R²',fmt(adjusted_r2,5),'Có hiệu chỉnh số tham số')
+            with m3: metric_card('Residual RMSE',fmt(metrics['RMSE'],5),'Sai số trên đơn vị thuộc tính')
+            with m4: metric_card('Sample count',f'{n:,}',f'{parameter_count} hệ số mô hình')
+            spatial_fig,diag_fig=make_trend_diagnostic_figs(
+                coords,values,fitted,resid,st.session_state.var_name
+            )
+            left,right=st.columns([1.12,1],gap='large')
+            with left:
+                st.markdown('**01A · SPATIAL RESIDUAL FIELD**')
+                st.caption('Mỗi điểm là một mẫu đo thực tế; màu biểu diễn phần dư (giá trị quan sát − giá trị xu hướng).')
+                st.plotly_chart(
+                    style_fig(spatial_fig,510),use_container_width=True,
+                    config={'displaylogo':False,'responsive':True,'toImageButtonOptions':{'format':'png','scale':3}}
+                )
+            with right:
+                st.markdown('**01B · RESIDUAL DIAGNOSTICS**')
+                st.caption('Kiểm tra phần dư quanh mức 0 và phân bố sai số; không nội suy thêm giữa các điểm mẫu.')
+                st.plotly_chart(
+                    style_fig(diag_fig,510),use_container_width=True,
+                    config={'displaylogo':False,'responsive':True,'toImageButtonOptions':{'format':'png','scale':3}}
+                )
+            with st.expander('Hệ số mô hình xu hướng · Trend coefficients'):
+                st.json(metrics['coefficients'])
+                st.caption('Các tọa độ đầu vào được chuẩn hóa trước khi hồi quy; hệ số ở đây thuộc hệ tọa độ chuẩn hóa.')
+        else:
+            st.caption('Chọn bậc đa thức và chạy FIT SPATIAL TREND để xem bản đồ phần dư cùng các chỉ số đánh giá.')
+
+        st.divider()
+        st.markdown('### 02 · Search neighborhood')
+        st.caption('Xác định vị trí mục tiêu, bán kính tìm kiếm và số mẫu lân cận tối đa. Kết quả được xếp theo khoảng cách hiệu dụng.')
+        with st.container(border=True):
+            target_col,settings_col=st.columns([1.08,1],gap='large')
+            names=['Depth'] if coords.shape[1]==1 else (['X','Y'] if coords.shape[1]==2 else ['X','Y','Z'])
+            defaults=np.median(coords,axis=0)
+            target=[]
+            with target_col:
+                st.markdown('**Target location**')
+                target_cols=st.columns(len(names))
+                for col,name,val in zip(target_cols,names,defaults):
+                    with col:
+                        target.append(st.number_input(
+                            f'Target {name}',value=float(val),format='%.6g',key=f'neigh_target_{name}'
+                        ))
+            with settings_col:
+                st.markdown('**Search parameters**')
+                radius=st.number_input(
+                    'Search radius',min_value=0.000001,
+                    value=float(max(np.ptp(coords,axis=0).max()*.15,1e-5)),
+                    format='%.6g',key='neigh_radius'
+                )
+                max_neighbors=st.slider(
+                    'Maximum neighbors',1,min(50,len(values)),min(12,len(values)),
+                    key='neigh_max_neighbors'
+                )
+                neighborhood_scale=1.0
+                if coords.shape[1]==3:
+                    neighborhood_scale=st.number_input(
+                        'Vertical distance scale',0.01,100.0,
+                        float(st.session_state.get('lag_settings',{}).get('vertical_scale',1.0)),
+                        0.1,key='neigh_vertical_scale'
+                    )
+            run_search=st.button(
+                'FIND NEIGHBORING SAMPLES',type='primary',
+                use_container_width=True
+            )
+        if run_search:
+            try:
+                search_coords=coords.copy()
+                search_target=np.asarray(target,dtype=float).copy()
+                if coords.shape[1]==3:
+                    search_coords[:,2]*=neighborhood_scale
+                    search_target[2]*=neighborhood_scale
+                tree=cKDTree(search_coords)
+                dist,idx=tree.query(
+                    search_target,k=min(max_neighbors,len(values)),
+                    distance_upper_bound=radius
+                )
+                dist=np.atleast_1d(dist); idx=np.atleast_1d(idx)
+                ok=np.isfinite(dist)&(idx<len(values))
+                if ok.any():
+                    tab=pd.DataFrame({
+                        'Sample ID':idx[ok]+1,'Distance':dist[ok],
+                        'Property':values[idx[ok]]
+                    })
+                    for j,nm in enumerate(names):
+                        tab[nm]=coords[idx[ok],j]
+                    st.session_state.neighborhood=tab.sort_values('Distance').reset_index(drop=True)
+                    st.session_state.neighborhood_meta={
+                        'target':np.asarray(target,dtype=float).tolist(),
+                        'radius':float(radius),'vertical_scale':float(neighborhood_scale),
+                        'max_neighbors':int(max_neighbors)
+                    }
+                else:
+                    st.session_state.neighborhood=pd.DataFrame()
+                    st.session_state.neighborhood_meta={
+                        'target':np.asarray(target,dtype=float).tolist(),
+                        'radius':float(radius),'vertical_scale':float(neighborhood_scale),
+                        'max_neighbors':int(max_neighbors)
+                    }
+            except Exception as exc:
+                st.error(f'Không thể tìm kiếm lân cận: {exc}')
+
+        tab=st.session_state.get('neighborhood')
+        meta=st.session_state.get('neighborhood_meta')
+        if tab is not None and meta is not None:
             if len(tab):
-                st.success(f'Found {len(tab)} samples inside search radius.')
-                st.dataframe(tab,use_container_width=True)
-            else: st.info('Không tìm thấy mẫu nào trong bán kính đã chọn.')
+                nearest=float(tab['Distance'].min())
+                mean_distance=float(tab['Distance'].mean())
+                coverage=nearest/float(meta['radius'])*100 if meta['radius']>0 else np.nan
+                st.markdown('**Search results**')
+                r1,r2,r3,r4=st.columns(4)
+                with r1: metric_card('Neighbors found',f"{len(tab)} / {meta['max_neighbors']}",'Mẫu nằm trong bán kính')
+                with r2: metric_card('Nearest distance',fmt(nearest,5),'Khoảng cách hiệu dụng nhỏ nhất')
+                with r3: metric_card('Mean distance',fmt(mean_distance,5),'Trung bình các mẫu được chọn')
+                with r4: metric_card('Nearest / radius',f'{coverage:.1f}%','Mức sử dụng bán kính')
+                spatial_neigh,distance_neigh=make_neighborhood_figs(
+                    coords,values,meta['target'],tab,meta['radius'],st.session_state.var_name
+                )
+                map_col,dist_col=st.columns([1.18,0.82],gap='large')
+                with map_col:
+                    st.markdown('**02A · SEARCH GEOMETRY**')
+                    st.plotly_chart(
+                        style_fig(spatial_neigh,500),use_container_width=True,
+                        config={'displaylogo':False,'responsive':True,'toImageButtonOptions':{'format':'png','scale':3}}
+                    )
+                with dist_col:
+                    st.markdown('**02B · NEIGHBOR RANKING**')
+                    st.plotly_chart(
+                        style_fig(distance_neigh,500),use_container_width=True,
+                        config={'displaylogo':False,'responsive':True,'toImageButtonOptions':{'format':'png','scale':3}}
+                    )
+                if coords.shape[1]==3:
+                    st.caption(
+                        'Khoảng cách được tính với hệ số hiệu chỉnh phương đứng đã chọn. '
+                        'Biểu đồ XYZ hiển thị tọa độ hình học gốc; màu và thứ hạng dùng khoảng cách hiệu dụng.'
+                    )
+                with st.expander('Bảng mẫu lân cận · chi tiết tọa độ và thuộc tính'):
+                    display_tab=tab.copy()
+                    display_tab['Distance']=display_tab['Distance'].map(lambda v:fmt(v,7))
+                    display_tab['Property']=display_tab['Property'].map(lambda v:fmt(v,7))
+                    st.dataframe(display_tab,use_container_width=True,hide_index=True)
+            else:
+                st.info('Không tìm thấy mẫu nào trong bán kính đã chọn. Hãy tăng bán kính hoặc kiểm tra tọa độ mục tiêu.')
+        else:
+            st.caption('Chưa có kết quả tìm kiếm. Nhập vị trí mục tiêu và chạy FIND NEIGHBORING SAMPLES để hiển thị vùng lân cận.')
 
 with tabs[5]:
     st.markdown('<div class="section-head">Cross-validation & export center</div><div class="section-sub">Leave-one-out validation và gói kết quả có thể tải về để lưu trữ hoặc đưa vào báo cáo.</div>',unsafe_allow_html=True)
