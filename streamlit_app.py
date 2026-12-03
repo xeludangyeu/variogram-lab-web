@@ -613,7 +613,7 @@ with tabs[3]:
                     except Exception as exc: st.error(str(exc))
             if st.session_state.get('grid') is not None:
                 xx,yy,pred,sd=st.session_state.grid
-                f=go.Figure(go.Contour(x=xx[0,:],y=yy[:,0],z=pred,colorscale=PALETTE[palette_name],ncontours=35,connectgaps=False,colorbar=dict(title=st.session_state.var_name),contours=dict(showlines=True,width=.35),hovertemplate='X=%{x:.4g}<br>Y=%{y:.4g}<br>Estimate=%{z:.5g}<extra></extra>'))
+                f=go.Figure(go.Contour(x=xx[0,:],y=yy[:,0],z=pred,colorscale=PALETTE[palette_name],ncontours=35,connectgaps=False,colorbar=dict(title=st.session_state.var_name),contours=dict(showlines=True),line=dict(width=.35),hovertemplate='X=%{x:.4g}<br>Y=%{y:.4g}<br>Estimate=%{z:.5g}<extra></extra>'))
                 f.add_trace(go.Scatter(x=coords[:,0],y=coords[:,1],mode='markers',name='Observed samples',marker=dict(size=6,color='white',line=dict(color='#172b4d',width=1))))
                 f.update_layout(title=f'2D {method} · {st.session_state.var_name}',xaxis_title=st.session_state.coordinate_names[0],yaxis_title=st.session_state.coordinate_names[1],yaxis_scaleanchor='x',yaxis_scaleratio=1)
                 st.plotly_chart(style_fig(f,620),use_container_width=True)
