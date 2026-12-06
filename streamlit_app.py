@@ -621,7 +621,14 @@ def make_neighborhood_figs(coords, values, target, tab, radius, var_name, *, ani
         for latitude in np.linspace(-np.pi/2,np.pi/2,7):
             ring=target[:2,None]+radius*np.cos(latitude)*np.outer(major,np.cos(angle))+radius*float(anisotropy_ratio)*np.cos(latitude)*np.outer(minor,np.sin(angle))
             zring=target[2]+(radius/max(float(vertical_scale),1e-12))*np.sin(latitude)*np.ones_like(angle)
-            spatial.add_trace(go.Scatter3d(x=ring[0],y=ring[1],z=zring,mode='lines',name='Search ellipsoid' if latitude==-np.pi/2 else None,showlegend=latitude==-np.pi/2,line=dict(color='rgba(210,139,50,.75)',width=2,dash='dash'),hoverinfo='skip'))
+            show_ellipsoid_legend = bool(np.isclose(latitude, -np.pi / 2))
+            spatial.add_trace(go.Scatter3d(
+                x=ring[0], y=ring[1], z=zring, mode='lines',
+                name='Search ellipsoid' if show_ellipsoid_legend else None,
+                showlegend=show_ellipsoid_legend,
+                line=dict(color='rgba(210,139,50,.75)',width=2,dash='dash'),
+                hoverinfo='skip'
+            ))
         spatial.add_trace(go.Scatter3d(
             x=coords[:,0],y=coords[:,1],z=coords[:,2],mode='markers',
             name='All samples',marker=dict(size=3,color='#b9c5d4',opacity=.34),

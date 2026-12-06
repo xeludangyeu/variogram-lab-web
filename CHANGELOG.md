@@ -2,6 +2,11 @@
 
 ## V5 VIP
 
+### 3D neighborhood hotfix (2026-12-06)
+- Fixed the XYZ search-neighborhood crash caused by passing a NumPy boolean scalar to Plotly `Scatter3d.showlegend`; the legend flag is now explicitly converted to a native Python `bool`.
+- Added a regression test that constructs the 3D ellipsoid traces using the installed Plotly validator.
+
+
 ### Visual diagnostics
 - Added high-resolution, masked contour rendering for 2D interpolation.
 - Added smooth XYZ orthogonal slices and a section-based 3D volume renderer.
