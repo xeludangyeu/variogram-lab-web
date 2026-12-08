@@ -13,6 +13,7 @@ from scipy.spatial import QhullError
 
 from cokriging import CURVES, fit, grid, holdout, prepare
 from variogram_core import _metric_coords, read_data
+from grid_settings import grid_controls
 
 
 @st.cache_data(max_entries=8, show_spinner=False)
@@ -78,6 +79,42 @@ def spatial_plot(coords, values, targets, field, axes, name, colorscale, positiv
                                      aspectmode='auto'))
     fig.update_layout(title=name, height=540, margin=dict(l=10,r=10,t=55,b=10))
     return fig
+
+
+def static_xyz(figure, axes, title, colorscale, positive_down):
+    """Render the same observations or selected three sections without WebGL."""
+    from matplotlib import colormaps
+    from matplotlib.cm import ScalarMappable
+    from matplotlib.colors import Normalize
+    from matplotlib.figure import Figure
+
+    cmap = colormaps['terrain' if colorscale == 'Earth' else colorscale.lower()]
+    image = Figure(figsize=(8, 5.5), layout='constrained')
+    ax = image.add_subplot(projection='3d')
+    first = figure.data[0]
+    if first.type == 'scatter3d':
+        colors = np.asarray(first.marker.color)
+        mappable = ax.scatter(first.x, first.y, first.z, c=colors, cmap=cmap,
+                              s=11, depthshade=False)
+    else:
+        norm = Normalize(first.cmin, first.cmax)
+        mappable = ScalarMappable(norm=norm, cmap=cmap)
+        for plane in figure.data:
+            xyz = [np.asarray(c) for c in (plane.x, plane.y, plane.z)]
+            field = np.asarray(plane.surfacecolor)
+            # Color a face by its four nodes and omit cells extending beyond the hull.
+            cells = (field[:-1,:-1] + field[1:,:-1] + field[:-1,1:] + field[1:,1:]) / 4
+            rgba = cmap(norm(cells))
+            rgba[~np.isfinite(cells), 3] = 0
+            ax.plot_surface(*xyz, facecolors=rgba, rstride=1, cstride=1,
+                            shade=False, linewidth=0, antialiased=False)
+    ax.set(xlabel=axes[0], ylabel=axes[1], zlabel=axes[2], title=title)
+    if positive_down:
+        ax.invert_zaxis()
+    image.colorbar(mappable, ax=ax, shrink=.7, pad=.1)
+    png = io.BytesIO()
+    image.savefig(png, format='png', dpi=140)
+    return png.getvalue()
 
 
 def result_zip(axes, names, params, model, table, targets, est, var, cv):
@@ -148,8 +185,9 @@ def render(ds, axes, primary, missing, colorscale):
         cutoff = st.number_input('Lag tối đa (đơn vị khoảng cách hiệu dụng)', min_value=1e-8,
                                  value=float(extent/2), format='%.5g')
         bins = st.slider('Số lớp lag', 5, 30, 12)
-        n_grid = st.slider('Số nút trên mỗi trục', 6, 24, 12)
         neighbors = st.slider('Lân cận gần nhất cho mỗi thuộc tính', 3, 30, 12)
+    grid_mode, n_grid, spacing = grid_controls(coords, axes, [(3,32)]*len(axes), [12]*len(axes),
+                                              f'ck_grid_{len(axes)}', groups=groups)
     signature = (tuple(axes), tuple(names), group, z_scale, cutoff, bins, n_grid, neighbors,
                  hashlib.sha256(coords.tobytes()+values.tobytes()).hexdigest(),
                  None if groups is None else hashlib.sha256(pd.util.hash_array(groups).tobytes()).hexdigest())
@@ -167,6 +205,8 @@ def render(ds, axes, primary, missing, colorscale):
     if result is None:
         return
     model, table, (targets, est, var) = result
+    supported = int(np.isfinite(est[:,0]).sum())
+    st.caption(f'{supported:,} / {len(targets):,} nút nằm trong bao lồi và có kết quả nội suy.')
     variograms(model, table, names, cutoff)
     st.caption('Điểm là semivariance theo lớp lag. Đường là mô hình đồng vùng hóa tuyến tính (LMC). '
                'Variogram chéo giữ nguyên dấu. Di chuột để xem số cặp.')
@@ -188,7 +228,12 @@ def render(ds, axes, primary, missing, colorscale):
     field = np.sqrt(var[:,idx]) if view=='Độ lệch chuẩn' else est[:,idx]
     fig = spatial_plot(coords, values[:,idx], targets, field, axes, f'{view} · {attr}', colorscale,
                        down, view=='Mẫu đo')
-    st.plotly_chart(fig, use_container_width=True)
+    if len(axes) == 3 and st.checkbox('Xem ảnh 3D tĩnh (PNG, dùng khi máy thiếu WebGL)', key='ck_png'):
+        png = static_xyz(fig, axes, f'{view} · {attr}', colorscale, down)
+        st.image(png, caption=f'{view} · {attr}')
+        st.download_button('Tải ảnh 3D PNG', png, file_name='co_kriging_3D.png', mime='image/png')
+    else:
+        st.plotly_chart(fig, use_container_width=True)
     st.caption('Lưới chỉ hiển thị trong bao lồi của tập vị trí mẫu. Độ lệch chuẩn là căn phương sai co-kriging theo LMC đã khớp.')
     if st.button('Kiểm định trên 20% giếng / vị trí giữ lại', key='ck_validate'):
         try:
@@ -205,6 +250,8 @@ def render(ds, axes, primary, missing, colorscale):
         if group:
             st.write('Giếng/nhóm kiểm tra: ' + ', '.join(map(str, cv[1])))
     params = dict(vertical_scale=z_scale, cutoff=cutoff, bins=bins, neighbors=neighbors,
-                  grid_resolution=n_grid, group=group, log10_second=log_b, lag_min_pairs=3)
+                  grid_resolution=dict(zip(axes,n_grid)), grid_mode=grid_mode,
+                  grid_spacing=dict(zip(axes,spacing.tolist())), grid_nodes=len(targets),
+                  grid_cells=int(np.prod(np.asarray(n_grid)-1)), grid_nodes_inside_hull=supported, group=group, log10_second=log_b, lag_min_pairs=3)
     st.download_button('Tải variogram, mô hình, lưới và kết quả kiểm định', result_zip(
         axes, names, params, model, table, targets, est, var, cv), file_name='cokriging_results.zip')

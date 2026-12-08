@@ -145,3 +145,13 @@ Mở tab **07 · CO-KRIGING** để chạy bộ XYZ tổng hợp 750 mẫu tại
 - Kiểm định giữ lại khoảng 20% số giếng (hoặc vị trí), ẩn cả hai biến rồi khớp lại LMC trên tập huấn luyện. Ordinary kriging dùng cùng variogram biên và lân cận của biến đích để đánh giá riêng tác động của thông tin chéo. Đây là một lần chia cố định. So sánh RMSE, MAE và ME trong từng thuộc tính và trên cùng thang. Nút tải ở tab 07 xuất lưới, mô hình, bảng lag cùng bảng kiểm định nếu đã chạy.
 
 Tham khảo phương pháp LMC và variogram chéo trong [gstat](https://r-spatial.github.io/gstat/reference/fit.lmc.html).
+
+## Chia lưới nội suy XY và XYZ
+
+Ở tab 04 và tab 07, chọn **Thủ công** để nhập số nút cho từng trục, hoặc **Tự động** để đề xuất lưới từ khoảng cách lấy mẫu. Ứng dụng hiển thị tổng số nút, số ô và bước lưới thực tế theo đơn vị tọa độ. Tab 07 còn cho biết số nút có kết quả bên trong bao lồi và xuất hình học lưới vào model.json.
+
+Với trục có chiều dài L và N nút gồm cả hai đầu, bước thực tế bằng L/(N−1). Lưới XYZ có Nx·Ny·Nz nút và (Nx−1)(Ny−1)(Nz−1) ô. Số lớp lag dùng cho variogram là một tham số riêng.
+
+Chế độ tự động lấy bước mục tiêu ngang bằng một nửa trung vị khoảng cách XY tới vị trí lân cận gần nhất. Khi có mã giếng ở tab 07, mỗi giếng được đại diện bởi tọa độ XY trung vị. Bước Z mục tiêu dùng trung vị khoảng cách giữa các cao độ liên tiếp trong từng giếng; khi thiếu mã giếng, sử dụng các lớp Z lặp hoặc số khoảng đứng xấp xỉ căn bậc ba số mẫu trừ 1. Số nút đề xuất là ceil(L/bước mục tiêu)+1, giới hạn theo kích thước lưới mà giao diện hỗ trợ. Đây là gợi ý hình học ban đầu; có thể kiểm tra độ nhạy bằng cách đổi lưới thủ công.
+
+Bộ XYZ tổng hợp 750 mẫu, tọa độ X_m/Y_m/TVDSS_m và nhóm Well_ID: lưới thủ công mặc định 12×12×12; tự động 23×16×25. Chọn “Xem ảnh 3D tĩnh” nếu trình duyệt thiếu WebGL.

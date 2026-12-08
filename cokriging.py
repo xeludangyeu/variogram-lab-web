@@ -152,7 +152,10 @@ def predict(coords, values, targets, model, neighbors, ordinary_only=False):
 
 
 def grid(coords, values, model, vertical_scale, resolution, neighbors):
-    axes = [np.linspace(c.min(), c.max(), resolution) for c in coords.T]
+    counts = np.broadcast_to(resolution, (coords.shape[1],))
+    if (counts < 2).any() or not np.equal(counts, np.floor(counts)).all():
+        raise ValueError('Mỗi trục cần ít nhất hai nút và số nút phải nguyên.')
+    axes = [np.linspace(c.min(), c.max(), int(n)) for c,n in zip(coords.T,counts)]
     mesh = np.meshgrid(*axes, indexing='ij')
     targets = np.column_stack([x.ravel() for x in mesh])
     # Rescaling for the hull predicate improves conditioning without changing containment.

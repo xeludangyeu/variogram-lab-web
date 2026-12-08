@@ -25,6 +25,7 @@ from advanced_v5 import balanced_neighbor_search, data_quality_summary, directio
 from reporting_v5 import build_excel_workbook, build_html_report, figure_bytes
 import visual_v4 as visual
 from cokriging_ui import render as render_cokriging
+from grid_settings import grid_controls
 
 # -----------------------------------------------------------------------------
 # Page configuration and visual system
@@ -1119,6 +1120,16 @@ with tabs[3]:
         power=st.number_input('IDW power',0.5,5.0,2.0,0.25)
         radius_txt=st.text_input('Search radius (để trống = không giới hạn)','')
         radius=float(radius_txt) if radius_txt.strip() else None
+        if coords.shape[1] in (2,3):
+            dim = coords.shape[1]
+            bounds = [(10,160), (10,160)] if dim == 2 else [(4,35), (4,35), (3,20)]
+            defaults = (90,90) if dim == 2 else (14,14,8)
+            _, counts, _ = grid_controls(coords, st.session_state.coordinate_names, bounds, defaults,
+                                         f'map_grid_{dim}', margin=.05 if dim == 2 else 0.)
+            if st.session_state.get('map_grid_counts', counts) != counts:
+                for out in ('grid', 'export_bytes'):
+                    st.session_state.pop(out,None)
+            st.session_state.map_grid_counts = counts
         if coords.shape[1]==1:
             nx=st.slider('Profile resolution',50,300,250,10)
             if st.button('RUN 1D DEPTH KRIGING',type='primary'):
@@ -1137,7 +1148,7 @@ with tabs[3]:
                 fig.update_layout(title='1D property profile vs depth',xaxis_title='Depth',yaxis_title=st.session_state.var_name,legend=dict(orientation='h',y=1.12))
                 st.plotly_chart(style_fig(fig,540),use_container_width=True)
         elif coords.shape[1]==2:
-            nx=st.slider('Grid NX',20,160,90,10); ny=st.slider('Grid NY',20,160,90,10)
+            nx, ny = counts
             if st.button('RUN 2D KRIGING / IDW',type='primary'):
                 with st.spinner('Đang nội suy lưới 2D...'):
                     try: st.session_state.grid=create_map(coords,values,fit,nx=nx,ny=ny,neighbors=nbh,method=method,power=power,max_radius=radius,anisotropy_azimuth=anisotropy_azimuth,anisotropy_ratio=anisotropy_ratio)
@@ -1150,9 +1161,8 @@ with tabs[3]:
                 st.pyplot(fig2d,use_container_width=True)
                 if not np.isfinite(st.session_state.grid[3]).any(): st.info('IDW không cung cấp kriging estimation SD.')
         else:
-            nx=st.slider('Grid NX',4,35,14); ny=st.slider('Grid NY',4,35,14); nz=st.slider('Grid NZ',3,20,8)
+            nx, ny, nz = counts
             zscale=st.number_input('Vertical distance scale (Z)',0.01,100.0,float(st.session_state.get('lag_settings',{}).get('vertical_scale',1.0)),0.1)
-            st.caption(f'Tổng số voxel: {nx*ny*nz:,}. Lưới lớn hơn cần nhiều tài nguyên máy chủ hơn.')
             if st.button('RUN XYZ 3D VOLUME',type='primary'):
                 with st.spinner('Đang tính thể tích XYZ 3D...'):
                     try: st.session_state.grid=create_volume(coords,values,fit,nx=nx,ny=ny,nz=nz,neighbors=nbh,method=method,power=power,max_radius=radius,vertical_scale=zscale,anisotropy_azimuth=anisotropy_azimuth,anisotropy_ratio=anisotropy_ratio)

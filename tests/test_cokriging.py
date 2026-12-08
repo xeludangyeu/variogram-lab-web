@@ -7,6 +7,7 @@ import pandas as pd
 from streamlit.testing.v1 import AppTest
 from cokriging import Model, empirical, fit, grid, holdout, predict, prepare
 from cokriging_ui import result_zip
+from grid_settings import suggest_grid
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -83,14 +84,38 @@ class CokrigingTests(unittest.TestCase):
             self.assertEqual(len(saved), 7**3)
             np.testing.assert_allclose(saved.estimate_b, est[:,1], equal_nan=True)
 
+    def test_rectangular_grid_and_well_based_spacing(self):
+        xyz = np.array([[x,y,z] for x in [0.,20.,40.] for y in [0.,20.] for z in [0.,5.,10.]])
+        wells = np.repeat(np.arange(6), 3)
+        shape = suggest_grid(xyz, [(2,32)]*3, np.ptp(xyz,axis=0), wells)
+        self.assertEqual(shape, (5,3,3))
+        for dim, counts in [(2,(6,8)),(3,(5,7,9))]:
+            x = self.x[:,:dim]
+            target,est,var = grid(x,self.v,self.model,1.,counts,8)
+            self.assertEqual(len(est), np.prod(counts))
+            self.assertEqual(tuple(len(np.unique(col)) for col in target.T), counts)
+            self.assertTrue(np.isfinite(var).any())
+
     def test_ui_demo_analysis_validation_and_invalidation(self):
         app = AppTest.from_file(str(ROOT/'streamlit_app.py'), default_timeout=50).run()
         next(b for b in app.button if b.label == 'Tính variogram và co-kriging').click().run()
         self.assertFalse(app.exception)
         self.assertEqual(len(app.get('plotly_chart')), 4)
+        app.checkbox(key='ck_png').check().run()
+        self.assertFalse(app.exception)
+        self.assertIn('Tải ảnh 3D PNG', [b.label for b in app.get('download_button')])
         app.button(key='ck_validate').click().run()
         self.assertFalse(app.exception)
         self.assertIn('ck_cv', app.session_state)
+        app.radio(key='ck_grid_3_mode').set_value('Tự động').run()
+        self.assertNotIn('ck_result', app.session_state)
+        self.assertFalse(app.exception)
+        app.radio(key='ck_grid_3_mode').set_value('Thủ công').run()
+        app.number_input(key='ck_grid_3_Z').set_value(8).run()
+        next(b for b in app.button if b.label == 'Tính variogram và co-kriging').click().run()
+        self.assertFalse(app.exception)
+        targets = app.session_state['ck_result'][2][0]
+        self.assertEqual(len(targets), 12*12*8)
         app.checkbox(key='ck_log').check().run()
         self.assertFalse(app.exception)
         self.assertNotIn('ck_result', app.session_state)
