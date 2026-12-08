@@ -26,6 +26,8 @@ from reporting_v5 import build_excel_workbook, build_html_report, figure_bytes
 import visual_v4 as visual
 from cokriging_ui import render as render_cokriging
 from grid_settings import grid_controls
+from grid_diagnostics import sensitivity_panel, well_groups
+import hashlib
 
 # -----------------------------------------------------------------------------
 # Page configuration and visual system
@@ -1124,8 +1126,12 @@ with tabs[3]:
             dim = coords.shape[1]
             bounds = [(10,160), (10,160)] if dim == 2 else [(4,35), (4,35), (3,20)]
             defaults = (90,90) if dim == 2 else (14,14,8)
-            _, counts, _ = grid_controls(coords, st.session_state.coordinate_names, bounds, defaults,
-                                         f'map_grid_{dim}', margin=.05 if dim == 2 else 0.)
+            axes = st.session_state.coordinate_names
+            groups = well_groups(coords, st.session_state.get('dataset'), axes)
+            _, counts, _ = grid_controls(coords, axes, bounds, defaults,
+                                         f'map_grid_{dim}', margin=.05 if dim == 2 else 0., groups=groups)
+            if dim == 3 and np.prod(counts) > 25000:
+                st.warning('Lưới vượt 25.000 nút; giảm NX, NY hoặc NZ trước khi chạy thể tích.')
             if st.session_state.get('map_grid_counts', counts) != counts:
                 for out in ('grid', 'export_bytes'):
                     st.session_state.pop(out,None)
@@ -1186,6 +1192,22 @@ with tabs[3]:
                     st.warning('Không có voxel hợp lệ trong vùng tìm kiếm. Hãy tăng bán kính hoặc số điểm lân cận.')
                 else:
                     st.info('Interactive isosurface yêu cầu lưới đầy đủ không có voxel thiếu; các mặt cắt và volume view vẫn khả dụng.')
+
+        if coords.shape[1] in (2,3):
+            def run_grid_level(shape):
+                kwargs = dict(nx=shape[0],ny=shape[1],neighbors=nbh,method=method,power=power,
+                              max_radius=radius,anisotropy_azimuth=anisotropy_azimuth,anisotropy_ratio=anisotropy_ratio)
+                if dim == 2:
+                    result = create_map(coords,values,fit,**kwargs)
+                else:
+                    result = create_volume(coords,values,fit,nz=shape[2],vertical_scale=zscale,**kwargs)
+                return np.column_stack([x.ravel() for x in result[:dim]]), result[dim].ravel()
+            sensitivity_signature = (hashlib.sha256(coords.tobytes()+values.tobytes()).hexdigest(),
+                                     repr(fit),method,nbh,power,radius,anisotropy_azimuth,anisotropy_ratio,
+                                     zscale if dim==3 else 1.)
+            sensitivity_panel(run_grid_level,coords,axes,counts,bounds,[st.session_state.var_name],
+                              f'map_sensitivity_{dim}',sensitivity_signature,margin=.05 if dim==2 else 0.,
+                              cap=25000 if dim==3 else 25600)
 
 with tabs[4]:
     st.markdown('<div class="section-head">Trend & search neighborhood</div><div class="section-sub">Tách xu hướng quy mô lớn khỏi phần dư; đánh giá chất lượng mô hình và xác định các mẫu hỗ trợ quanh vị trí mục tiêu.</div>',unsafe_allow_html=True)

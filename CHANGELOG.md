@@ -1,5 +1,9 @@
 # Changelog
 
+## Grid resolution diagnostics
+- Added physical spacing inputs, actual grid spacing, sample/well grid preview, and coarse-to-fine sensitivity with timing and common-domain RMSE/MAE for ordinary interpolation and co-kriging. The finest grid is a numerical reference, not ground truth.
+
+
 ## V5 VIP
 
 ### 3D neighborhood hotfix (2026-12-06)

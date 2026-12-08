@@ -14,6 +14,7 @@ from scipy.spatial import QhullError
 from cokriging import CURVES, fit, grid, holdout, prepare
 from variogram_core import _metric_coords, read_data
 from grid_settings import grid_controls
+from grid_diagnostics import sensitivity_panel
 
 
 @st.cache_data(max_entries=8, show_spinner=False)
@@ -205,6 +206,11 @@ def render(ds, axes, primary, missing, colorscale):
     if result is None:
         return
     model, table, (targets, est, var) = result
+    def run_grid_level(shape):
+        points, predictions, _ = grid(coords,values,model,z_scale,shape,neighbors)
+        return points, predictions
+    sensitivity_panel(run_grid_level,coords,axes,n_grid,[(3,32)]*len(axes),names,
+                      f'ck_sensitivity_{len(axes)}',signature,cap=32768 if len(axes)==3 else 1024)
     supported = int(np.isfinite(est[:,0]).sum())
     st.caption(f'{supported:,} / {len(targets):,} nút nằm trong bao lồi và có kết quả nội suy.')
     variograms(model, table, names, cutoff)
