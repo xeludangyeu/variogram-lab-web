@@ -709,7 +709,7 @@ def make_neighborhood_figs(coords, values, target, tab, radius, var_name, *, ani
 # -----------------------------------------------------------------------------
 with st.sidebar:
     st.markdown("### 📐 VARIOGRAM LAB")
-    st.caption("V5 VIP · QC + GRID · Build 2026-12-08-R3")
+    st.caption("V5 VIP · QC + GRID · Build 2026-12-08-R4")
     upload=st.file_uploader('Mở dữ liệu',type=['dat','las','csv','tsv','txt','xlsx','xlsm'])
     project_upload=st.file_uploader('Mở project đã lưu (.json)',type=['json'],key='project_upload')
     st.markdown('---')
@@ -816,40 +816,47 @@ with tabs[0]:
             for col,(lab,val) in zip(cols_m,[('Valid samples',stats['records']),('Excluded',stats['excluded']),('Mean',fmt(stats['mean'],5)),('Variance',fmt(stats['variance'],5)),('Dimension',st.session_state.mode)]):
                 with col: metric_card(lab,str(val))
             if stats.get('geometry_warning'): st.warning(stats['geometry_warning'])
-            with st.expander('Advanced data QC · Phân phối chuẩn & biến đổi dữ liệu',expanded=True):
-                # SessionState inherits Mapping.values(); use get() for the stored
-                # "values" array instead of attribute access to the mapping method.
-                qc_coords=st.session_state.get('coords')
-                qc_values=st.session_state.get('values')
-                qc=data_quality_summary(qc_coords,qc_values)
-                q1,q2,q3,q4=st.columns(4)
-                q1.metric('IQR outlier flags',f"{qc['iqr_outlier_count']:,}",'Chỉ cảnh báo, không tự xóa')
-                q2.metric('Duplicate locations merged',f"{int(stats.get('duplicates_averaged',0)):,}",'Theo bước chuẩn bị dữ liệu')
-                q3.metric('Unique locations',f"{qc['unique_locations']:,}")
-                q4.metric('Coefficient of variation',fmt(qc['coefficient_of_variation'],4))
-                st.markdown('##### Distribution QC · Normality & transformation')
-                raw=st.session_state.get('raw_values')
-                if raw is None:
-                    st.warning('Project cũ không lưu thuộc tính gốc; tải lại tệp gốc để so sánh trước/sau.')
-                else:
-                    st.caption('Đang dùng: '+st.session_state.get('transform',RAW))
-                    qc_key='qc_dist_'+hashlib.sha256(raw.tobytes()+qc_coords.tobytes()+str(st.session_state.var_name).encode()).hexdigest()[:16]
-                    choice,y,meta=qc_panel(raw,st.session_state.get('transform',RAW),qc_key)
-                    if st.button('Áp dụng biến đổi vào Variogram / Kriging',key=qc_key+'_apply',disabled=y is None):
-                        st.session_state.update(values=y,stats=updated_stats(stats,y,meta),transform=choice)
-                        for old in ('iso','directions','fits','chosen_fit','manual_fit','grid','cv_df','cv_metrics','aniso','trend','neighborhood','neighborhood_meta','export_bytes','analysis_summary','selected_model','directional_summary','kriging_anisotropy','empirical','lag_settings'):
-                            st.session_state.pop(old,None)
-                        st.rerun()
-                    data=pd.DataFrame(qc_coords,columns=st.session_state.coordinate_names)
-                    data['Original_property']=raw
-                    data['Active_property']=qc_values
-                    st.download_button('Tải dữ liệu gốc và đã biến đổi',data.to_csv(index=False).encode('utf-8-sig'),
-                                       file_name='qc_transformed_data.csv',mime='text/csv',key=qc_key+'_export')
-                hist=go.Figure(go.Histogram(x=qc_values,marker=dict(color='#167e9b',line=dict(color='white',width=1))))
-                hist.update_layout(title='Property distribution · QC view',xaxis_title=st.session_state.var_name,yaxis_title='Sample count')
-                st.plotly_chart(style_fig(hist,330),use_container_width=True,config={'displaylogo':False})
-                st.json(_json_safe(qc))
-                st.caption(qc['note'])
+            qc_coords=st.session_state.get('coords')
+            qc_values=st.session_state.get('values')
+            qc=data_quality_summary(qc_coords,qc_values)
+            st.markdown('### 01 · Kiểm tra phân phối chuẩn và biến đổi dữ liệu')
+            raw=st.session_state.get('raw_values')
+            if raw is None and st.session_state.get('transform') == RAW:
+                raw=qc_values.copy()
+                st.session_state.raw_values=raw
+            if raw is None:
+                st.warning('Phiên làm việc cũ chưa lưu dữ liệu gốc. Nhấn lại nút XÁC NHẬN DỮ LIỆU phía trên để mở chức năng biến đổi. Không biến đổi lần hai từ dữ liệu đã biến đổi.')
+            else:
+                st.caption('Thuộc tính: '+str(st.session_state.var_name)+' · Phương pháp đang dùng: '+st.session_state.get('transform',RAW))
+                qc_key='qc_dist_'+hashlib.sha256(raw.tobytes()+qc_coords.tobytes()+str(st.session_state.var_name).encode()).hexdigest()[:16]
+                choice,y,meta=qc_panel(raw,st.session_state.get('transform',RAW),qc_key)
+                if st.button('Áp dụng biến đổi vào Variogram / Kriging',key=qc_key+'_apply',disabled=y is None,type='primary'):
+                    st.session_state.update(values=y,stats=updated_stats(stats,y,meta),transform=choice)
+                    for old in ('iso','directions','fits','chosen_fit','manual_fit','grid','cv_df','cv_metrics','aniso','trend','neighborhood','neighborhood_meta','export_bytes','analysis_summary','selected_model','directional_summary','kriging_anisotropy','empirical','lag_settings'):
+                        st.session_state.pop(old,None)
+                    st.rerun()
+                data=pd.DataFrame(qc_coords,columns=st.session_state.coordinate_names)
+                data['Original_property']=raw
+                data['Active_property']=qc_values
+                st.download_button('Tải dữ liệu gốc và đã biến đổi',data.to_csv(index=False).encode('utf-8-sig'),
+                                   file_name='qc_transformed_data.csv',mime='text/csv',key=qc_key+'_export')
+            st.markdown('### 02 · QC chất lượng dữ liệu đang dùng')
+            q1,q2,q3,q4=st.columns(4)
+            q1.metric('Ngoại lai IQR',f"{qc['iqr_outlier_count']:,}",'Chỉ cảnh báo, không tự xóa')
+            q2.metric('Bản ghi trùng đã gộp',f"{int(stats.get('duplicates_averaged',0)):,}")
+            q3.metric('Vị trí duy nhất',f"{qc['unique_locations']:,}")
+            q4.metric('Hệ số biến thiên',fmt(qc['coefficient_of_variation'],4))
+            with st.expander('Bảng thống kê chi tiết · QC',expanded=False):
+                labels={'samples':'Số mẫu','duplicate_coordinate_records':'Bản ghi tọa độ trùng còn lại',
+                        'unique_locations':'Số vị trí duy nhất','iqr_outlier_count':'Số mẫu bị gắn cờ IQR',
+                        'q1':'Tứ phân vị Q1 (25%)','median':'Trung vị (50%)','q3':'Tứ phân vị Q3 (75%)',
+                        'iqr_lower_fence':'Ngưỡng dưới IQR','iqr_upper_fence':'Ngưỡng trên IQR',
+                        'minimum':'Giá trị nhỏ nhất','maximum':'Giá trị lớn nhất','mean':'Trung bình',
+                        'standard_deviation':'Độ lệch chuẩn','coefficient_of_variation':'Hệ số biến thiên'}
+                table=pd.DataFrame([{'Chỉ tiêu':label,'Giá trị':fmt(qc[k],6) if isinstance(qc[k],(float,np.floating)) else str(qc[k])}
+                                    for k,label in labels.items() if k in qc])
+                st.dataframe(table,hide_index=True,use_container_width=True)
+                st.caption('Ngoại lai IQR chỉ được đánh dấu để xem xét; không tự động xóa mẫu.')
         with st.expander('Xem dữ liệu gốc'):
             st.dataframe(df.head(100),use_container_width=True,height=300)
 
