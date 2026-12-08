@@ -27,7 +27,7 @@ import visual_v4 as visual
 from cokriging_ui import render as render_cokriging
 from grid_settings import grid_controls
 from grid_diagnostics import sensitivity_panel, well_groups
-import hashlib
+from distribution_qc import RAW, METHODS, ADAPTIVE, transform_property, qc_panel, updated_stats
 
 # -----------------------------------------------------------------------------
 # Page configuration and visual system
@@ -74,7 +74,7 @@ div[data-testid="stExpander"] { background:white; border:1px solid var(--line); 
 # -----------------------------------------------------------------------------
 # Utilities
 # -----------------------------------------------------------------------------
-TRANSFORMS = ['Gốc (không biến đổi)', 'log10', 'ln', 'sqrt', 'Rank / (N+1)', 'Median indicator (Z >= median)', 'Normal score (rankit)']
+TRANSFORMS = METHODS
 WEIGHTS = ['Không trọng số', 'Theo số cặp N(h)', 'Theo sqrt(N)', 'Ưu tiên khoảng cách ngắn']
 ESTIMATORS = ['Classical', 'Cressie-Hawkins (robust)', 'Dowd (robust median)']
 PALETTE = {'Scientific':'Viridis', 'GS+ Spectrum':'Turbo', 'Terrain':'Earth', 'Cividis':'Cividis', 'Thermal':'Magma'}
@@ -289,7 +289,7 @@ def build_project_payload():
     iso=st.session_state.get('iso'); directions=st.session_state.get('directions',{})
     fits=st.session_state.get('fits',[]); chosen=st.session_state.get('chosen_fit')
     summary=st.session_state.get('directional_summary')
-    return _json_safe({'format':'VARIOGRAM_LAB_PROJECT','version':'5.0','dataset_title':st.session_state.get('dataset_title','Saved project'),'variable':st.session_state.get('var_name','Property'),'mode':st.session_state.get('mode','2D'),'coordinate_names':st.session_state.get('coordinate_names',list('XYZ'[:coords.shape[1]])),'transform':st.session_state.get('transform','Gốc (không biến đổi)'),'coords':coords,'values':values,'statistics':st.session_state.get('stats',{}),'lag_settings':st.session_state.get('lag_settings',{}),'isotropic_variogram':iso.to_dict(orient='records') if iso is not None else None,'directional_variograms':{str(k):v.to_dict(orient='records') for k,v in directions.items()},'fits':[f.dictionary() for f in fits],'chosen_fit':chosen.dictionary() if chosen is not None else None,'empirical_sill':st.session_state.get('empirical'),'directional_summary':{'table':summary['table'].to_dict(orient='records'),'major_azimuth':summary.get('major_azimuth'),'major_range':summary.get('major_range'),'minor_range':summary.get('minor_range'),'minor_major_ratio':summary.get('minor_major_ratio'),'note':summary.get('note')} if summary else None,'kriging_anisotropy':st.session_state.get('kriging_anisotropy',{})})
+    return _json_safe({'format':'VARIOGRAM_LAB_PROJECT','version':'5.0','dataset_title':st.session_state.get('dataset_title','Saved project'),'variable':st.session_state.get('var_name','Property'),'mode':st.session_state.get('mode','2D'),'coordinate_names':st.session_state.get('coordinate_names',list('XYZ'[:coords.shape[1]])),'transform':st.session_state.get('transform','Gốc (không biến đổi)'),'coords':coords,'values':values,'raw_values':st.session_state.get('raw_values'),'statistics':st.session_state.get('stats',{}),'lag_settings':st.session_state.get('lag_settings',{}),'isotropic_variogram':iso.to_dict(orient='records') if iso is not None else None,'directional_variograms':{str(k):v.to_dict(orient='records') for k,v in directions.items()},'fits':[f.dictionary() for f in fits],'chosen_fit':chosen.dictionary() if chosen is not None else None,'empirical_sill':st.session_state.get('empirical'),'directional_summary':{'table':summary['table'].to_dict(orient='records'),'major_azimuth':summary.get('major_azimuth'),'major_range':summary.get('major_range'),'minor_range':summary.get('minor_range'),'minor_major_ratio':summary.get('minor_major_ratio'),'note':summary.get('note')} if summary else None,'kriging_anisotropy':st.session_state.get('kriging_anisotropy',{})})
 
 
 def restore_project(payload):
@@ -298,11 +298,15 @@ def restore_project(payload):
     if coords.ndim!=2 or coords.shape[1] not in (1,2,3) or len(coords)!=len(values) or len(values)<3: raise ValueError('Cấu trúc tọa độ/thuộc tính trong project không hợp lệ.')
     names=list(payload.get('coordinate_names') or list('XYZ'[:coords.shape[1]]))
     if len(names)!=coords.shape[1]: names=list('XYZ'[:coords.shape[1]])
-    var_name=str(payload.get('variable','Property')); frame=pd.DataFrame({names[i]:coords[:,i] for i in range(coords.shape[1])}); frame[var_name]=values
+    var_name=str(payload.get('variable','Property')); frame=pd.DataFrame({names[i]:coords[:,i] for i in range(coords.shape[1])}); raw_payload=payload.get('raw_values')
+    raw_values=np.asarray(raw_payload,dtype=float) if raw_payload is not None else (values.copy() if payload.get('transform',RAW)==RAW else None)
+    if raw_values is not None and (raw_values.shape!=values.shape or not np.isfinite(raw_values).all()):
+        raise ValueError('Dữ liệu gốc lưu trong project không hợp lệ.')
+    frame[var_name]=raw_values if raw_values is not None else values
     title=str(payload.get('dataset_title','Saved project')); ds=Dataset(frame,title,'Saved VARIOGRAM LAB project','VARIOGRAM LAB Project')
     stats=payload.get('statistics') or {}; stats.update({'records':len(values),'excluded':int(stats.get('excluded',0)),'mean':float(np.mean(values)),'variance':float(np.var(values,ddof=1)) if len(values)>1 else 0.0,'dimension':coords.shape[1]})
     for key in ('geometry_rank','duplicates_averaged'): stats.setdefault(key,0)
-    st.session_state.update(dataset=ds,upload_name=title,coords=coords,values=values,stats=stats,mode=str(payload.get('mode','2D')),var_name=var_name,coordinate_names=names,dataset_title=title,transform=str(payload.get('transform','Gốc (không biến đổi)')),lag_settings=payload.get('lag_settings') or {})
+    st.session_state.update(dataset=ds,upload_name=title,coords=coords,raw_values=raw_values,values=values,stats=stats,mode=str(payload.get('mode','2D')),var_name=var_name,coordinate_names=names,dataset_title=title,transform=str(payload.get('transform','Gốc (không biến đổi)')),lag_settings=payload.get('lag_settings') or {})
     iso=payload.get('isotropic_variogram'); st.session_state.iso=pd.DataFrame(iso) if iso else None
     directions={}
     for key,records in (payload.get('directional_variograms') or {}).items():
@@ -339,6 +343,8 @@ def build_export_zip():
     project=build_project_payload()
     if coords is not None and values is not None:
         names=st.session_state.get('coordinate_names',list('XYZ'[:coords.shape[1]])); clean=pd.DataFrame({names[i]:coords[:,i] for i in range(coords.shape[1])}); clean[var_name]=values
+        raw=st.session_state.get('raw_values')
+        if raw is not None: clean['Original_property']=raw
         sheets['Clean data']=clean; tables['Clean data']=clean
     if iso is not None: sheets['Isotropic variogram']=iso; tables['Isotropic variogram']=iso
     if dirs:
@@ -735,7 +741,7 @@ if upload is not None:
             st.session_state.dataset=ds
             st.session_state.upload_name=upload.name
             st.session_state.upload_signature=signature
-            for key in ['coords','values','stats','iso','directions','fits','chosen_fit','manual_fit','grid','cv_df','cv_metrics','aniso','trend','neighborhood','export_bytes','analysis_summary','selected_model','directional_summary','kriging_anisotropy']:
+            for key in ['coords','raw_values','values','stats','iso','directions','fits','chosen_fit','manual_fit','grid','cv_df','cv_metrics','aniso','trend','neighborhood','export_bytes','analysis_summary','selected_model','directional_summary','kriging_anisotropy']:
                 st.session_state.pop(key,None)
         except Exception as exc:
             st.error(f'Không đọc được tệp: {exc}')
@@ -760,7 +766,7 @@ with tabs[0]:
         first_is_depth=any(token in first_name for token in ['depth','dept','measured depth','md','tvd'])
         default_mode=0 if ds.format.startswith('LAS') or first_is_depth else 1
         mode=st.radio('Loại hình dữ liệu', ['1D · Depth','2D · XY','3D · XYZ'],horizontal=True,index=default_mode)
-        transform=st.selectbox('Biến đổi thuộc tính',TRANSFORMS)
+        transform=st.selectbox('Biến đổi thuộc tính ban đầu',TRANSFORMS,help='Có thể đổi và so sánh phương pháp ngay trong Advanced data QC sau khi xác nhận.')
         missing_text=st.text_input('Giá trị thiếu (phân cách bằng dấu phẩy)','-9999, -999, -999.25')
         try: missing=tuple(float(v.strip()) for v in missing_text.split(',') if v.strip())
         except Exception: missing=(-9999.,-999.,-999.25)
@@ -769,8 +775,10 @@ with tabs[0]:
             prop_col=st.selectbox('Thuộc tính cần phân tích',cols,index=cols.index(guess_col(cols,['porosity','poro','perm'])) if guess_col(cols,['porosity','poro','perm']) in cols else min(1,len(cols)-1))
             if st.button('XÁC NHẬN DỮ LIỆU 1D',type='primary',use_container_width=True):
                 try:
-                    coords,values,stats=prepare_depth(ds,depth_col,prop_col,transform,missing)
-                    st.session_state.update(coords=coords,values=values,stats=stats,mode='1D',var_name=prop_col,coordinate_names=['Depth'],dataset_title=ds.title,transform=transform)
+                    coords,raw_values,stats=prepare_depth(ds,depth_col,prop_col,RAW,missing)
+                    values,meta=transform_property(raw_values,transform)
+                    stats=updated_stats(stats,values,meta)
+                    st.session_state.update(coords=coords,raw_values=raw_values,values=values,stats=stats,mode='1D',var_name=prop_col,coordinate_names=['Depth'],dataset_title=ds.title,transform=transform)
                     for key in ['iso','directions','fits','chosen_fit','manual_fit','grid','cv_df','cv_metrics','aniso','trend','neighborhood','export_bytes','selected_model','directional_summary','kriging_anisotropy']: st.session_state.pop(key,None)
                     st.success(f'Đã chuẩn bị {len(values)} mẫu theo chiều sâu.')
                 except Exception as exc: st.error(str(exc))
@@ -780,8 +788,10 @@ with tabs[0]:
             prop_col=st.selectbox('Thuộc tính Z (Porosity / Perm / ...)',cols,index=cols.index(guess_col(cols,['porosity','poro','perm'])) if guess_col(cols,['porosity','poro','perm']) in cols else min(2,len(cols)-1))
             if st.button('XÁC NHẬN DỮ LIỆU 2D',type='primary',use_container_width=True):
                 try:
-                    coords,values,stats=prepare_xyz(ds,xcol,ycol,prop_col,transform,missing)
-                    st.session_state.update(coords=coords,values=values,stats=stats,mode='2D',var_name=prop_col,coordinate_names=[xcol,ycol],dataset_title=ds.title,transform=transform)
+                    coords,raw_values,stats=prepare_xyz(ds,xcol,ycol,prop_col,RAW,missing)
+                    values,meta=transform_property(raw_values,transform)
+                    stats=updated_stats(stats,values,meta)
+                    st.session_state.update(coords=coords,raw_values=raw_values,values=values,stats=stats,mode='2D',var_name=prop_col,coordinate_names=[xcol,ycol],dataset_title=ds.title,transform=transform)
                     for key in ['iso','directions','fits','chosen_fit','manual_fit','grid','cv_df','cv_metrics','aniso','trend','neighborhood','export_bytes','selected_model','directional_summary','kriging_anisotropy']: st.session_state.pop(key,None)
                     st.success(f'Đã chuẩn bị {len(values)} mẫu XY.')
                 except Exception as exc: st.error(str(exc))
@@ -792,8 +802,10 @@ with tabs[0]:
             prop_col=st.selectbox('Thuộc tính cần nội suy',cols,index=cols.index(guess_col(cols,['porosity','poro','perm'])) if guess_col(cols,['porosity','poro','perm']) in cols else min(3,len(cols)-1))
             if st.button('XÁC NHẬN DỮ LIỆU XYZ',type='primary',use_container_width=True):
                 try:
-                    coords,values,stats=prepare_xyz(ds,xcol,ycol,prop_col,transform,missing,coordinate_zcol=zcoord)
-                    st.session_state.update(coords=coords,values=values,stats=stats,mode='3D',var_name=prop_col,coordinate_names=[xcol,ycol,zcoord],dataset_title=ds.title,transform=transform)
+                    coords,raw_values,stats=prepare_xyz(ds,xcol,ycol,prop_col,RAW,missing,coordinate_zcol=zcoord)
+                    values,meta=transform_property(raw_values,transform)
+                    stats=updated_stats(stats,values,meta)
+                    st.session_state.update(coords=coords,raw_values=raw_values,values=values,stats=stats,mode='3D',var_name=prop_col,coordinate_names=[xcol,ycol,zcoord],dataset_title=ds.title,transform=transform)
                     for key in ['iso','directions','fits','chosen_fit','manual_fit','grid','cv_df','cv_metrics','aniso','trend','neighborhood','export_bytes','selected_model','directional_summary','kriging_anisotropy']: st.session_state.pop(key,None)
                     st.success(f'Đã chuẩn bị {len(values)} mẫu XYZ.')
                 except Exception as exc: st.error(str(exc))
@@ -815,6 +827,24 @@ with tabs[0]:
                 q2.metric('Duplicate locations merged',f"{int(stats.get('duplicates_averaged',0)):,}",'Theo bước chuẩn bị dữ liệu')
                 q3.metric('Unique locations',f"{qc['unique_locations']:,}")
                 q4.metric('Coefficient of variation',fmt(qc['coefficient_of_variation'],4))
+                st.markdown('##### Distribution QC · Normality & transformation')
+                raw=st.session_state.get('raw_values')
+                if raw is None:
+                    st.warning('Project cũ không lưu thuộc tính gốc; tải lại tệp gốc để so sánh trước/sau.')
+                else:
+                    st.caption('Đang dùng: '+st.session_state.get('transform',RAW))
+                    qc_key='qc_dist_'+hashlib.sha256(raw.tobytes()+qc_coords.tobytes()+str(st.session_state.var_name).encode()).hexdigest()[:16]
+                    choice,y,meta=qc_panel(raw,st.session_state.get('transform',RAW),qc_key)
+                    if st.button('Áp dụng biến đổi vào Variogram / Kriging',key=qc_key+'_apply',disabled=y is None):
+                        st.session_state.update(values=y,stats=updated_stats(stats,y,meta),transform=choice)
+                        for old in ('iso','directions','fits','chosen_fit','manual_fit','grid','cv_df','cv_metrics','aniso','trend','neighborhood','neighborhood_meta','export_bytes','analysis_summary','selected_model','directional_summary','kriging_anisotropy','empirical','lag_settings'):
+                            st.session_state.pop(old,None)
+                        st.rerun()
+                    data=pd.DataFrame(qc_coords,columns=st.session_state.coordinate_names)
+                    data['Original_property']=raw
+                    data['Active_property']=qc_values
+                    st.download_button('Tải dữ liệu gốc và đã biến đổi',data.to_csv(index=False).encode('utf-8-sig'),
+                                       file_name='qc_transformed_data.csv',mime='text/csv',key=qc_key+'_export')
                 hist=go.Figure(go.Histogram(x=qc_values,marker=dict(color='#167e9b',line=dict(color='white',width=1))))
                 hist.update_layout(title='Property distribution · QC view',xaxis_title=st.session_state.var_name,yaxis_title='Sample count')
                 st.plotly_chart(style_fig(hist,330),use_container_width=True,config={'displaylogo':False})
@@ -828,6 +858,7 @@ with tabs[1]:
     coords=st.session_state.get('coords'); values=st.session_state.get('values')
     if coords is None: st.info('Hãy hoàn thành bước xác nhận dữ liệu ở tab 01 trước.')
     else:
+        st.caption('Thang thuộc tính đang tính: '+st.session_state.get('transform',RAW))
         default_active,default_interval=default_lags(coords)
         a,b,c,d=st.columns(4)
         with a: active=st.number_input('Active lag distance',min_value=0.000001,value=float(default_active),format='%.6g')
@@ -1104,6 +1135,7 @@ with tabs[3]:
     coords=st.session_state.get('coords'); values=st.session_state.get('values'); fit=st.session_state.get('chosen_fit')
     if coords is None or fit is None: st.info('Cần chạy Variogram & AutoFit trước khi nội suy.')
     else:
+        st.caption('Kết quả và SD ở thang '+st.session_state.get('transform',RAW)+'; chưa back-transform sang đơn vị gốc.')
         method_options=['Ordinary Kriging','IDW'] if fit.model=='Linear' else ['Ordinary Kriging','Simple Kriging','IDW']
         method=st.selectbox('Interpolation method',method_options)
         aniso_info=st.session_state.get('directional_summary') or {}
@@ -1391,6 +1423,9 @@ with tabs[4]:
             st.caption('Chưa có kết quả tìm kiếm. Nhập vị trí mục tiêu và chạy FIND NEIGHBORING SAMPLES để hiển thị vùng lân cận.')
 
 with tabs[5]:
+    if st.session_state.get('transform',RAW) in ADAPTIVE:
+        st.warning('Kiểm định hiện tại có điều kiện trên phép biến đổi đã fit toàn bộ mẫu; chưa phải kiểm định độc lập end-to-end. Không dùng p-value hay RMSE này để tuyên bố độ chính xác ngoài mẫu.')
+    st.caption('Sai số kiểm định ở thang '+st.session_state.get('transform',RAW))
     st.markdown('<div class="section-head">Cross-validation & export center</div><div class="section-sub">Leave-one-out validation và gói kết quả có thể tải về để lưu trữ hoặc đưa vào báo cáo.</div>',unsafe_allow_html=True)
     coords=st.session_state.get('coords'); values=st.session_state.get('values'); fit=st.session_state.get('chosen_fit')
     if coords is None or fit is None: st.info('Cần chạy Variogram & AutoFit trước.')

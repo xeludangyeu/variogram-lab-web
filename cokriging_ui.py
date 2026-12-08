@@ -15,6 +15,7 @@ from cokriging import CURVES, fit, grid, holdout, prepare
 from variogram_core import _metric_coords, read_data
 from grid_settings import grid_controls
 from grid_diagnostics import sensitivity_panel
+from distribution_qc import RAW, NORMALIZERS, ADAPTIVE, transform_property, preview
 
 
 @st.cache_data(max_entries=8, show_spinner=False)
@@ -166,16 +167,41 @@ def render(ds, axes, primary, missing, colorscale):
     b = c2.selectbox('Thuộc tính thứ hai', others, index=idx)
     log_b = st.checkbox(f'Dùng log10 cho {b}', key='ck_log',
                         help='Kết quả, phương sai và sai số của thuộc tính thứ hai sẽ ở thang log10.')
-    names = [a, f'log10({b})' if log_b else b]
+    names = [a, b]
     rest = [c for c in df.columns if c not in axes+[a,b]]
     group_default = next((i+1 for i,c in enumerate(rest) if str(c).lower() in ('well','well_id','wellid','giếng')), 0)
     group = st.selectbox('Giữ nguyên nhóm khi kiểm định', [None]+rest, index=group_default,
                          format_func=lambda c: 'Theo từng vị trí mẫu' if c is None else str(c))
     try:
-        coords, values, groups, merged = prepare(df, axes, [a,b], missing, log_b, group)
+        coords, raw_values, groups, merged = prepare(df, axes, [a,b], missing, False, group)
     except ValueError as exc:
         st.warning(str(exc))
         return
+    t1,t2=st.columns(2)
+    mode_a=t1.selectbox('Biến đổi thuộc tính thứ nhất',NORMALIZERS,key='ck_transform_a')
+    mode_b=t2.selectbox('Biến đổi thuộc tính thứ hai',NORMALIZERS,key='ck_transform_b',disabled=log_b)
+    if log_b: mode_b='log10'
+    modes=(mode_a,mode_b)
+    values=raw_values.copy()
+    metadata=[]
+    try:
+        for j,mode in enumerate(modes):
+            values[:,j],meta=transform_property(raw_values[:,j],mode)
+            metadata.append(meta)
+    except (ValueError,RuntimeError,OverflowError,FloatingPointError) as exc:
+        st.session_state.pop('ck_result',None)
+        st.session_state.pop('ck_cv',None)
+        st.warning(str(exc))
+        return
+    names=[name if mode==RAW else f'{mode}({name})' for name,mode in zip([a,b],modes)]
+    if st.checkbox('QC phân phối trước / sau cho hai thuộc tính',key='ck_distribution_preview'):
+        for j,name in enumerate([a,b]):
+            st.markdown('##### '+str(name))
+            preview(raw_values[:,j],values[:,j],modes[j],f'ck_qc_{j}')
+            if 'lambda' in metadata[j]: st.write('λ:',metadata[j]['lambda'])
+    st.caption('Biến đổi sau khi gộp vị trí trùng; variogram, cross-variogram, nội suy và sai số nằm trên thang đã chọn.')
+    if any(mode in ADAPTIVE for mode in modes):
+        st.warning('Kiểm định hiện tại dùng phép biến đổi fit toàn bộ mẫu; kết quả chỉ có điều kiện trên biến đổi, chưa kiểm định độc lập toàn quy trình.')
     counts = np.isfinite(values).sum(axis=0)
     st.caption(f'{counts[0]} vị trí có {a} · {counts[1]} vị trí có {b} · '
                f'{np.isfinite(values).all(axis=1).sum()} vị trí có cả hai · {merged} dòng trùng đã gộp theo trung bình.')
@@ -258,6 +284,6 @@ def render(ds, axes, primary, missing, colorscale):
     params = dict(vertical_scale=z_scale, cutoff=cutoff, bins=bins, neighbors=neighbors,
                   grid_resolution=dict(zip(axes,n_grid)), grid_mode=grid_mode,
                   grid_spacing=dict(zip(axes,spacing.tolist())), grid_nodes=len(targets),
-                  grid_cells=int(np.prod(np.asarray(n_grid)-1)), grid_nodes_inside_hull=supported, group=group, log10_second=log_b, lag_min_pairs=3)
+                  grid_cells=int(np.prod(np.asarray(n_grid)-1)), grid_nodes_inside_hull=supported, group=group, log10_second=log_b, lag_min_pairs=3, transformations=metadata, estimate_scale='transformed; no back-transform')
     st.download_button('Tải variogram, mô hình, lưới và kết quả kiểm định', result_zip(
         axes, names, params, model, table, targets, est, var, cv), file_name='cokriging_results.zip')

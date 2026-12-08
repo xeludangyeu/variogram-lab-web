@@ -1,5 +1,9 @@
 # Changelog
 
+## Distribution QC
+- Added before/after histograms and Q–Q plots, Shapiro–Wilk, D’Agostino, skewness and excess kurtosis; compare eligible transformations and apply explicitly from QC. Added Box–Cox, Yeo–Johnson, log1p, cube root, asinh and bounded logit. Preserve raw values, export parameters, label transformed scale, and independently transform both co-kriging properties. Adaptive-transform validation remains conditional, not fully nested.
+
+
 ## Grid resolution diagnostics
 - Added physical spacing inputs, actual grid spacing, sample/well grid preview, and coarse-to-fine sensitivity with timing and common-domain RMSE/MAE for ordinary interpolation and co-kriging. The finest grid is a numerical reference, not ground truth.
 
