@@ -709,7 +709,7 @@ def make_neighborhood_figs(coords, values, target, tab, radius, var_name, *, ani
 # -----------------------------------------------------------------------------
 with st.sidebar:
     st.markdown("### 📐 VARIOGRAM LAB")
-    st.caption("V5 VIP engine · Web interface")
+    st.caption("V5 VIP · QC + GRID · Build 2026-12-08-R3")
     upload=st.file_uploader('Mở dữ liệu',type=['dat','las','csv','tsv','txt','xlsx','xlsm'])
     project_upload=st.file_uploader('Mở project đã lưu (.json)',type=['json'],key='project_upload')
     st.markdown('---')
@@ -816,7 +816,7 @@ with tabs[0]:
             for col,(lab,val) in zip(cols_m,[('Valid samples',stats['records']),('Excluded',stats['excluded']),('Mean',fmt(stats['mean'],5)),('Variance',fmt(stats['variance'],5)),('Dimension',st.session_state.mode)]):
                 with col: metric_card(lab,str(val))
             if stats.get('geometry_warning'): st.warning(stats['geometry_warning'])
-            with st.expander('Advanced data QC · kiểm tra chất lượng dữ liệu',expanded=False):
+            with st.expander('Advanced data QC · Phân phối chuẩn & biến đổi dữ liệu',expanded=True):
                 # SessionState inherits Mapping.values(); use get() for the stored
                 # "values" array instead of attribute access to the mapping method.
                 qc_coords=st.session_state.get('coords')
