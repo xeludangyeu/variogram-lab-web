@@ -2,6 +2,7 @@
 """VARIOGRAM LAB WEB - Streamlit front-end for the V5 VIP geostatistics engine."""
 from __future__ import annotations
 
+import hashlib
 import io, json, math, tempfile, zipfile
 from pathlib import Path
 
@@ -23,6 +24,7 @@ from variogram_core import (
 from advanced_v5 import balanced_neighbor_search, data_quality_summary, directional_range_summary
 from reporting_v5 import build_excel_workbook, build_html_report, figure_bytes
 import visual_v4 as visual
+from cokriging_ui import render as render_cokriging
 
 # -----------------------------------------------------------------------------
 # Page configuration and visual system
@@ -703,7 +705,7 @@ with st.sidebar:
     project_upload=st.file_uploader('Mở project đã lưu (.json)',type=['json'],key='project_upload')
     st.markdown('---')
     st.markdown('**Quy trình phân tích**')
-    st.markdown('1. Nạp dữ liệu và gán cột\n2. Tính Variogram & AutoFit\n3. Kiểm tra dị hướng\n4. Kriging / bản đồ\n5. Xu hướng & lân cận\n6. Cross-validation & xuất')
+    st.markdown('1. Nạp dữ liệu và gán cột\n2. Tính Variogram & AutoFit\n3. Kiểm tra dị hướng\n4. Kriging / bản đồ\n5. Xu hướng & lân cận\n6. Cross-validation & xuất\n7. Co-kriging hai thuộc tính')
     st.markdown('---')
     palette_name=st.selectbox('Bảng màu bản đồ',list(PALETTE.keys()),index=0)
     st.caption('HYBRID UI · Sidebar tối, workspace sáng. Làm mượt chỉ tác động hiển thị, không thay đổi dữ liệu tính toán gốc.')
@@ -720,7 +722,7 @@ if project_upload is not None:
             st.error(f'Không thể mở project: {exc}')
 
 if upload is not None:
-    signature=f'{upload.name}:{len(upload.getvalue())}'
+    signature=(upload.name, hashlib.sha256(upload.getbuffer()).hexdigest())
     if st.session_state.get('upload_signature') != signature:
         try:
             suffix=Path(upload.name).suffix
@@ -738,7 +740,7 @@ if upload is not None:
 # -----------------------------------------------------------------------------
 # Main tabs
 # -----------------------------------------------------------------------------
-tabs=st.tabs(['01 · DỮ LIỆU','02 · VARIOGRAM & AUTOFIT','03 · ANISOTROPY','04 · KRIGING / BẢN ĐỒ','05 · XU HƯỚNG & LÂN CẬN','06 · KIỂM ĐỊNH & XUẤT'])
+tabs=st.tabs(['01 · DỮ LIỆU','02 · VARIOGRAM & AUTOFIT','03 · ANISOTROPY','04 · KRIGING / BẢN ĐỒ','05 · XU HƯỚNG & LÂN CẬN','06 · KIỂM ĐỊNH & XUẤT','07 · CO-KRIGING'])
 
 with tabs[0]:
     st.markdown('<div class="section-head">Data workspace</div><div class="section-sub">Kiểm tra định dạng, chọn đúng tọa độ và biến thuộc tính. Không dùng Porosity/Permeability làm tọa độ.</div>',unsafe_allow_html=True)
@@ -1400,3 +1402,12 @@ with tabs[5]:
             st.download_button('⬇ DOWNLOAD VARIOGRAM RESULTS (.ZIP)',data=st.session_state.export_bytes,file_name='VARIOGRAM_LAB_WEB_RESULTS.zip',mime='application/zip',use_container_width=True)
 
 st.markdown('<div style="margin-top:24px;padding:12px 2px;border-top:1px solid #e1e8f0;color:#7b8798;font-size:11px">VARIOGRAM LAB WEB · V5 VIP · Independent geostatistics implementation · Always validate coordinate mapping, variogram assumptions and cross-validation before using results in engineering decisions.</div>',unsafe_allow_html=True)
+
+with tabs[6]:
+    if ds is None:
+        render_cokriging(None, [], None, (), PALETTE[palette_name])
+    else:
+        mapped = [depth_col] if mode.startswith('1D') else [xcol, ycol]
+        if mode.startswith('3D'):
+            mapped.append(zcoord)
+        render_cokriging(ds, mapped, prop_col, missing, PALETTE[palette_name])

@@ -132,3 +132,16 @@ VARIOGRAM_LAB_WEB/
 ├── README.md
 └── DEPLOY_GITHUB_VI.md
 ```
+
+## Co-kriging độ rỗng và độ thấm
+
+Mở tab **07 · CO-KRIGING** để chạy bộ XYZ tổng hợp 750 mẫu tại 30 giếng và tải CSV mẫu. Với dữ liệu riêng, tải tệp ở thanh bên rồi chọn XY hoặc XYZ và gán các trục ở tab 01. Chọn hai thuộc tính khác nhau ở tab 07. Với dữ liệu giếng, chọn cột mã giếng để giữ toàn bộ các mẫu của một giếng trong cùng tập kiểm định.
+
+- Hai direct semivariogram dùng toàn bộ vị trí có số đo của từng biến. Cross-semivariogram cổ điển dùng các cặp vị trí có đủ cả hai thuộc tính và giữ nguyên dấu của tích gia số. Bảng lag chứa khoảng cách trung bình, số cặp và semivariance. Khi vượt 500.000 cặp ứng viên trên một đường, phần mềm chọn ngẫu nhiên 500.000 cặp không lặp với seed 42 trước khi lọc theo lag.
+- Mô hình đồng vùng hóa tuyến tính (LMC) gồm nugget và một cấu trúc mũ chung. Hai ma trận 2 × 2 được khớp đồng thời bằng bình phương tối thiểu trên semivariance chuẩn hóa. Trọng số bình phương tỷ lệ với số cặp trong từng đường. Mỗi ma trận có đường chéo dương và hệ số tương quan nằm giữa −0,999 và +0,999. Range công bố là khoảng cách đạt 95% partial sill. Bảng nugget và partial sill dùng đơn vị của các thuộc tính đã chọn.
+- Ordinary co-kriging sử dụng từng tập lân cận theo biến, kể cả những vị trí chỉ có số đo của một thuộc tính. Với mỗi biến đích, tổng trọng số của biến đó bằng 1 và của biến phụ bằng 0. Nugget được xử lý như biến thiên vi mô của trường tại vị trí đo. Do đó mô hình tái tạo giá trị quan sát tại một điểm đã đo. Giá trị lặp tọa độ được gộp trung bình theo từng biến, trên thang phân tích.
+- Mô hình áp dụng cho trường có trung bình hằng trên lân cận, variogram chéo đối xứng và cùng miền địa chất. Các khoảng cách ngang dùng cùng thang. Hệ số Z cho phép thay đổi tỷ lệ liên tục đứng/ngang. Phải dùng cùng đơn vị chiều dài cho các trục. Khi chọn log10 cho k, dự báo, sai số và phương sai của k đều ở thang log10.
+- Chuyển giữa mẫu, ước lượng và độ lệch chuẩn cho từng biến. Với XYZ, kéo xoay ba mặt cắt và di chuyển lớp Z. Phần mềm tính thể tích trên lưới đều trong bao lồi. CSV giữ giá trị trống bên ngoài bao lồi. Các ô trong bao lồi vẫn có thể ở xa giếng.
+- Kiểm định giữ lại khoảng 20% số giếng (hoặc vị trí), ẩn cả hai biến rồi khớp lại LMC trên tập huấn luyện. Ordinary kriging dùng cùng variogram biên và lân cận của biến đích để đánh giá riêng tác động của thông tin chéo. Đây là một lần chia cố định. So sánh RMSE, MAE và ME trong từng thuộc tính và trên cùng thang. Nút tải ở tab 07 xuất lưới, mô hình, bảng lag cùng bảng kiểm định nếu đã chạy.
+
+Tham khảo phương pháp LMC và variogram chéo trong [gstat](https://r-spatial.github.io/gstat/reference/fit.lmc.html).
